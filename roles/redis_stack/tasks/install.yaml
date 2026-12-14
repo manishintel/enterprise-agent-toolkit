@@ -255,6 +255,34 @@
     fail_msg: "Redis Stack Helm install failed: {{ _redis_helm.msg | default('no error message returned') }}"
     quiet: true
 
+# With auth off and SVS on, the Secret stays (for REDIS_URL and the vector keys). A password written by an
+# older chart through `stringData` is not removed by Helm, so remove it here; apps must not try AUTH.
+- name: "redis_stack | Read the credentials Secret after install"
+  kubernetes.core.k8s_info:
+    kind: Secret
+    name: redis-stack-server-credentials
+    namespace: "{{ redis_stack_namespace }}"
+  register: _redis_secret_after
+  no_log: true
+  when:
+    - not (redis_stack_auth_enabled | bool)
+    - _svs_on | bool
+
+- name: "redis_stack | Remove the old password from the Secret (auth is off)"
+  kubernetes.core.k8s_json_patch:
+    kind: Secret
+    name: redis-stack-server-credentials
+    namespace: "{{ redis_stack_namespace }}"
+    patch:
+      - op: remove
+        path: /data/REDIS_PASSWORD
+  no_log: true
+  when:
+    - not (redis_stack_auth_enabled | bool)
+    - _svs_on | bool
+    - (_redis_secret_after.resources | default([]) | length) > 0
+    - _redis_secret_after.resources[0].data.REDIS_PASSWORD is defined
+
 - name: "redis_stack | Wait for pods to be ready"
   kubernetes.core.k8s_info:
     api_version: v1
