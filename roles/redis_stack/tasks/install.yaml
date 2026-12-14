@@ -118,18 +118,19 @@
   register: _svs_nodes_all
   when: _svs_intel | bool
 
-# Only nodes that can take the Redis pod now: not cordoned, and no NoSchedule / NoExecute taint other than
-# the control-plane taints the chart tolerates (charts/redis-stack/values.yaml tolerations).
+# Only nodes that can take the Redis pod now: not cordoned, no NoExecute taint, and no NoSchedule taint other
+# than the control-plane taints the chart tolerates (charts/redis-stack/values.yaml tolerations, NoSchedule only).
 - name: "redis_stack | SVS | Keep the Intel nodes that can take new pods"
   ansible.builtin.set_fact:
     _svs_nodes:
       resources: >-
         {%- set ok = [] -%}
         {%- for n in _svs_nodes_all.resources | default([]) -%}
-          {%- set blocking = (n.spec.taints | default([]))
-                | selectattr('effect', 'in', ['NoSchedule', 'NoExecute'])
-                | rejectattr('key', 'in', ['node-role.kubernetes.io/control-plane', 'node-role.kubernetes.io/master'])
-                | list -%}
+          {%- set taints = n.spec.taints | default([]) -%}
+          {%- set blocking = (taints | selectattr('effect', 'equalto', 'NoExecute') | list)
+                + (taints | selectattr('effect', 'equalto', 'NoSchedule')
+                   | rejectattr('key', 'in', ['node-role.kubernetes.io/control-plane', 'node-role.kubernetes.io/master'])
+                   | list) -%}
           {%- if not (n.spec.unschedulable | default(false)) and blocking | length == 0 -%}
             {%- set _ = ok.append(n) -%}
           {%- endif -%}
