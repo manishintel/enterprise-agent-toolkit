@@ -66,8 +66,21 @@ resources: {}
 # Extra redis-server arguments, e.g. ["--search-timeout", "10000", "--search-on-timeout", "fail"].
 extraArgs: []
 
-# Extra keys for the `<name>-credentials` Secret that tell apps which vector index to create,
-# e.g. {REDIS_VECTOR_ALGORITHM: SVS-VAMANA, REDIS_VECTOR_COMPRESSION: LVQ4x8}. Empty = none.
+# Extra keys for the `<name>-credentials` Secret that tell apps which vector index to create.
+# The redis_stack role fills these from redis_stack_svs_* when the SVS switch is on; empty = none.
+# How to choose the index and compression, with measured results:
+#   https://github.com/intel/agent-toolkit/blob/main/docs/reference/redis-svs-vamana.md#which-index-and-compression-to-choose
+# Keys and values:
+#   REDIS_VECTOR_ALGORITHM    FLAT | HNSW | SVS-VAMANA
+#   REDIS_VECTOR_COMPRESSION  none | LVQ4x4 | LVQ4x8 | LVQ8 | LVQ4 | LeanVec4x8 | LeanVec8x8
+#                             (SVS-VAMANA only; LVQ* / LeanVec* need the Intel image and Intel Xeon, see image above)
+#   REDIS_VECTOR_REDUCE       LeanVec target dimensions, e.g. "384" for 768-d vectors; omit = Redis default (half)
+#   REDIS_HYBRID_ADHOC_MAX    filters matching up to this many entries should use HYBRID_POLICY ADHOC_BF, e.g. "10000"
+# Example:
+#   vectorSearch:
+#     REDIS_VECTOR_ALGORITHM: SVS-VAMANA
+#     REDIS_VECTOR_COMPRESSION: LVQ4x8
+#     REDIS_HYBRID_ADHOC_MAX: "10000"
 vectorSearch: {}
 
 # Placement is left to the scheduler; Toolkit Manager applies workload-class

@@ -29,9 +29,17 @@ redis_stack_persistence_size: "10Gi"
 # measured results. When on, the toolkit tells apps (keys in the redis-stack-server-credentials Secret)
 # to create SVS-VAMANA indexes, and protects the shared Redis with a search timeout.
 redis_stack_svs_enabled: false
-# Compression the apps are told to use: none | LVQ4x4 | LVQ4x8 | LVQ8 | LeanVec4x8 | LeanVec8x8.
-# "none" runs on the official redis image. LVQ* and LeanVec* need an Intel build of Redis
-# (images/redis-intel-svs, set redis_stack_svs_image) on Intel Xeon with AVX-512.
+# Compression the apps are told to use. How to choose, with measured results:
+#   https://github.com/intel/agent-toolkit/blob/main/docs/reference/redis-svs-vamana.md#which-index-and-compression-to-choose
+#   none        no compression; runs on the official redis image (highest recall, no memory saving)
+#   LVQ4x4      fast search, low memory; usually for fewer than 768 dimensions
+#   LVQ4x8      higher recall than LVQ4x4, a little more memory (best recall at 768-d in our tests)
+#   LVQ8        faster index build than LVQ4x4; search likely slower
+#   LVQ4        largest memory saving; recall might be too low
+#   LeanVec4x8  fastest search and build for 768+ dimensions; reduces dimensions (see redis_stack_svs_reduce)
+#   LeanVec8x8  higher recall than LeanVec4x8 with the same dimension reduction
+# LVQ* and LeanVec* need an Intel build of Redis (images/redis-intel-svs, set redis_stack_svs_image) on
+# Intel Xeon with AVX-512; on the official image they silently become GlobalSQ8 (validate reports it).
 redis_stack_svs_compression: "none"
 redis_stack_svs_reduce: 0                 # LeanVec target dimensions; 0 = Redis default (half the dimensions)
 redis_stack_svs_image: ""                 # e.g. <registry>/redis-intel-svs (required for LVQ / LeanVec)
