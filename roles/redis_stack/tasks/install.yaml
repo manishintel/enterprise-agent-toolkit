@@ -88,11 +88,12 @@
   ansible.builtin.assert:
     that:
       - redis_stack_search_on_timeout in ['fail', 'return']
+      - redis_stack_search_timeout_ms | string is match('^[0-9]+$')
       - (redis_stack_search_timeout_ms | int) > 0
       - redis_stack_svs_reduce | string is match('^[0-9]+$')
       - redis_stack_svs_adhoc_max | string is match('^[0-9]+$')
     fail_msg: >-
-      redis_stack_search_on_timeout must be fail or return, redis_stack_search_timeout_ms a positive number of
+      redis_stack_search_on_timeout must be fail or return, redis_stack_search_timeout_ms a positive whole number of
       milliseconds, and redis_stack_svs_reduce / redis_stack_svs_adhoc_max whole numbers of 0 or more.
     quiet: true
   when: _svs_on | bool
@@ -161,12 +162,30 @@
         {%- set labels = node.metadata.labels | default({}) -%}
         {%- for term in _terms -%}
           {%- set t = namespace(match=true) -%}
-          {%- for e in term.matchExpressions | default([]) -%}
-            {%- set v = labels[e.key] | default(none) -%}
-            {%- if e.operator == 'In' and v not in e['values'] -%}{%- set t.match = false -%}{%- endif -%}
-            {%- if e.operator == 'NotIn' and v in e['values'] -%}{%- set t.match = false -%}{%- endif -%}
-            {%- if e.operator == 'Exists' and v is none -%}{%- set t.match = false -%}{%- endif -%}
-            {%- if e.operator == 'DoesNotExist' and v is not none -%}{%- set t.match = false -%}{%- endif -%}
+          {#- matchFields supports only metadata.name (Kubernetes rule); anything unknown fails closed -#}
+          {%- set exprs = (term.matchExpressions | default([]) | map('combine', {'_f': false}) | list)
+                        + (term.matchFields | default([]) | map('combine', {'_f': true}) | list) -%}
+          {%- if exprs | length == 0 -%}{%- set t.match = false -%}{%- endif -%}
+          {%- for e in exprs -%}
+            {%- if e._f -%}
+              {%- set v = node.metadata.name if e.key == 'metadata.name' else none -%}
+              {%- if e.key != 'metadata.name' or e.operator not in ['In', 'NotIn'] -%}{%- set t.match = false -%}{%- endif -%}
+            {%- else -%}
+              {%- set v = labels[e.key] | default(none) -%}
+            {%- endif -%}
+            {%- set vals = e['values'] | default([]) -%}
+            {%- if e.operator == 'In' and v not in vals -%}{%- set t.match = false -%}
+            {%- elif e.operator == 'NotIn' and v in vals -%}{%- set t.match = false -%}
+            {%- elif e.operator == 'Exists' and v is none -%}{%- set t.match = false -%}
+            {%- elif e.operator == 'DoesNotExist' and v is not none -%}{%- set t.match = false -%}
+            {%- elif e.operator in ['Gt', 'Lt'] -%}
+              {%- if v is none or not (v | string is match('^-?[0-9]+$')) or (vals | length) != 1
+                     or not (vals[0] | string is match('^-?[0-9]+$')) -%}{%- set t.match = false -%}
+              {%- elif e.operator == 'Gt' and not ((v | int) > (vals[0] | int)) -%}{%- set t.match = false -%}
+              {%- elif e.operator == 'Lt' and not ((v | int) < (vals[0] | int)) -%}{%- set t.match = false -%}
+              {%- endif -%}
+            {%- elif e.operator not in ['In', 'NotIn', 'Exists', 'DoesNotExist'] -%}{%- set t.match = false -%}
+            {%- endif -%}
           {%- endfor -%}
           {%- if t.match -%}{%- set ns.ok = true -%}{%- endif -%}
         {%- endfor -%}
