@@ -26,7 +26,9 @@ def count_keys(prefix):
         username = os.environ.get("REDIS_USERNAME")
         if username:
             cmd += ["--user", username]
-    cmd += ["--scan", "--pattern", glob_escape(prefix) + "*"]
+    # --no-raw makes redis-cli quote and escape each key, so a key that contains
+    # a newline is still printed on one line and counted once.
+    cmd += ["--no-raw", "--scan", "--pattern", glob_escape(prefix) + "*"]
     result = subprocess.run(cmd, env=env, capture_output=True, text=True)
     if result.returncode != 0:
         sys.exit(f"redis-cli failed for prefix {prefix!r}: {result.stderr.strip()}")
