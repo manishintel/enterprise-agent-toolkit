@@ -15,10 +15,14 @@
 #   docker build -t <registry>/redis-intel-svs:8.10.3 .
 #   docker push <registry>/redis-intel-svs:8.10.3
 ARG REDIS_VERSION=8.10.3
+# SHA256 of redis-full.tar.gz for REDIS_VERSION (from the Redis GitHub release); change both together.
+ARG REDIS_FULL_SHA256=5e0c00ed77f789fb1a4a30f1fbb58a793cc88c41c0f11f0e38e1b4f192991188
 
-FROM ubuntu:24.04 AS builder
+# Build on the same image the module runs in, so the C library and other system libraries match.
+FROM redis:${REDIS_VERSION} AS builder
 SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 ARG REDIS_VERSION
+ARG REDIS_FULL_SHA256
 ARG http_proxy
 ARG https_proxy
 ENV DEBIAN_FRONTEND=noninteractive
@@ -34,6 +38,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates
 # The release tarball bundles the module sources at the versions of this Redis release.
 WORKDIR /usr/src/redis
 RUN wget -q -O /tmp/redis-full.tar.gz "https://github.com/redis/redis/releases/download/${REDIS_VERSION}/redis-full.tar.gz" \
+    && echo "${REDIS_FULL_SHA256}  /tmp/redis-full.tar.gz" | sha256sum -c - \
     && tar -xzf /tmp/redis-full.tar.gz --strip-components=1 -C /usr/src/redis && rm /tmp/redis-full.tar.gz
 # The toolchain the modules need (LLVM, CMake, Rust), in this build stage only.
 RUN make bootstrap
@@ -53,10 +58,10 @@ COPY --from=builder /out/redisearch.so /usr/local/lib/redis/modules/redisearch.s
 COPY --from=builder /out/lib/ /usr/local/lib/redis/intel-svs/
 COPY --from=builder /out/licenses/ /usr/share/doc/redis-intel-svs/
 COPY NOTICE /usr/share/doc/redis-intel-svs/NOTICE
-ENV LD_LIBRARY_PATH=/usr/local/lib/redis/intel-svs
+ENV LD_LIBRARY_PATH=/usr/local/lib/redis/intel-svs${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}
 LABEL org.opencontainers.image.title="redis-intel-svs" \
       org.opencontainers.image.description="Redis 8.10.3 with Intel SVS LVQ / LeanVec (BUILD_INTEL_SVS_OPT=yes). Licensing: see /usr/share/doc/redis-intel-svs/NOTICE." \
-      org.opencontainers.image.licenses="RSALv2 AND LicenseRef-Intel-Simplified-Software-License"
+      org.opencontainers.image.licenses="LicenseRef-RSALv2 AND LicenseRef-Intel-Simplified-Software-License"
 # The official image's `redis` user (UID 999), as the redis-stack chart runs it.
 USER 999
 HEALTHCHECK NONE

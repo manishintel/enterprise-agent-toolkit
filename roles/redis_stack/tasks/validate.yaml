@@ -117,7 +117,7 @@
   kubernetes.core.k8s_exec:
     namespace: "{{ redis_stack_namespace }}"
     pod: "{{ _val_pods.resources[0].metadata.name }}"
-    command: "redis-cli {{ ('-a ' ~ (_redis_pass.stdout | trim | quote) ~ ' --no-auth-warning ') if (_redis_pass.stdout | default('') | trim | length > 0) else '' }}CONFIG GET search-*timeout"
+    command: "redis-cli {{ ('-a ' ~ (_redis_pass.stdout | trim | quote) ~ ' --no-auth-warning ') if (_redis_pass.stdout | default('') | trim | length > 0) else '' }}--raw CONFIG GET search-*timeout"
   register: _val_svs_cfg
   failed_when: false
   changed_when: false
@@ -154,7 +154,7 @@
       kubernetes.core.k8s_exec:
         namespace: "{{ redis_stack_namespace }}"
         pod: "{{ _val_pods.resources[0].metadata.name }}"
-        command: "redis-cli {{ ('-a ' ~ (_redis_pass.stdout | trim | quote) ~ ' --no-auth-warning ') if (_redis_pass.stdout | default('') | trim | length > 0) else '' }}FT.CREATE {{ _val_comp_index }} ON HASH PREFIX 1 {{ _val_comp_index }}: SCHEMA v VECTOR SVS-VAMANA 8 TYPE FLOAT32 DIM 16 DISTANCE_METRIC COSINE COMPRESSION {{ redis_stack_svs_compression }}"
+        command: "redis-cli {{ ('-a ' ~ (_redis_pass.stdout | trim | quote) ~ ' --no-auth-warning ') if (_redis_pass.stdout | default('') | trim | length > 0) else '' }}--raw FT.CREATE {{ _val_comp_index }} ON HASH PREFIX 1 {{ _val_comp_index }}: SCHEMA v VECTOR SVS-VAMANA 8 TYPE FLOAT32 DIM 16 DISTANCE_METRIC COSINE COMPRESSION {{ redis_stack_svs_compression }}"
       register: _val_comp_create
       failed_when: false
       changed_when: false
@@ -164,7 +164,7 @@
       kubernetes.core.k8s_exec:
         namespace: "{{ redis_stack_namespace }}"
         pod: "{{ _val_pods.resources[0].metadata.name }}"
-        command: "redis-cli {{ ('-a ' ~ (_redis_pass.stdout | trim | quote) ~ ' --no-auth-warning ') if (_redis_pass.stdout | default('') | trim | length > 0) else '' }}FT.INFO {{ _val_comp_index }}"
+        command: "redis-cli {{ ('-a ' ~ (_redis_pass.stdout | trim | quote) ~ ' --no-auth-warning ') if (_redis_pass.stdout | default('') | trim | length > 0) else '' }}--raw FT.INFO {{ _val_comp_index }}"
       register: _val_comp_info
       failed_when: false
       changed_when: false
@@ -180,6 +180,19 @@
       changed_when: false
       no_log: true
       when: "'OK' in _val_comp_create.stdout | default('')"
+
+# Report a failed FT.CREATE as itself, not as a compression problem.
+- name: "redis_stack | validate | SVS | Assert the test index was created"
+  ansible.builtin.assert:
+    that: "'OK' in _val_comp_create.stdout | default('')"
+    fail_msg: >-
+      Could not create a test SVS-VAMANA index with COMPRESSION {{ redis_stack_svs_compression }}:
+      {{ (_val_comp_create.stdout | default('') ~ ' ' ~ _val_comp_create.stderr | default('') ~ ' '
+          ~ _val_comp_create.msg | default('')) | trim }}
+    quiet: true
+  when:
+    - redis_stack_svs_enabled | bool
+    - redis_stack_svs_compression != 'none'
 
 - name: "redis_stack | validate | SVS | Assert the compression"
   vars:

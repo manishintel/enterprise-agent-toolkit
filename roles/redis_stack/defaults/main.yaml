@@ -41,7 +41,7 @@ redis_stack_svs_enabled: false
 # LVQ* and LeanVec* need an Intel build of Redis (images/redis-intel-svs, set redis_stack_svs_image) on
 # Intel Xeon with AVX-512; on the official image they silently become GlobalSQ8 (validate reports it).
 redis_stack_svs_compression: "none"
-redis_stack_svs_reduce: 0                 # LeanVec target dimensions; 0 = Redis default (half the dimensions)
+redis_stack_svs_reduce: 0                 # LeanVec only: target dimensions; 0 = Redis default (half the dimensions)
 redis_stack_svs_image: ""                 # e.g. <registry>/redis-intel-svs (required for LVQ / LeanVec)
 redis_stack_svs_tag: "8.10.3"
 redis_stack_svs_adhoc_max: 10000          # filters matching up to this many entries: apps use HYBRID_POLICY ADHOC_BF

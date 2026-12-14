@@ -184,8 +184,9 @@ from redisvl.index import SearchIndex
 from redisvl.query import VectorQuery
 
 attrs = {"algorithm": "svs-vamana", "dims": 768, "distance_metric": "cosine", "datatype": "float32"}
-if os.environ.get("REDIS_VECTOR_COMPRESSION", "none") != "none":
-    attrs["compression"] = os.environ["REDIS_VECTOR_COMPRESSION"]
+compression = os.environ.get("REDIS_VECTOR_COMPRESSION", "")  # empty when the switch is off
+if compression not in ("", "none"):
+    attrs["compression"] = compression
 schema = {
     "index": {"name": "agent_memory", "prefix": "memory", "storage_type": "hash"},
     "fields": [{"name": "user_id", "type": "tag"}, {"name": "text", "type": "text"},
@@ -209,7 +210,7 @@ RedisVL 0.34.0 reads a compressed index back with the wrong compression name (`G
 |---|---|---|---|
 | `redis_stack_svs_enabled` | `env/<name>/config.agent-toolkit.yaml` | `false` | The SVS switch |
 | `redis_stack_svs_compression` | same | `none` | Compression apps are told to use |
-| `redis_stack_svs_reduce` | same | `0` | LeanVec `REDUCE`; `0` = Redis default (half the dimensions) |
+| `redis_stack_svs_reduce` | same | `0` | LeanVec `REDUCE` (LeanVec only; install stops if set with another compression); `0` = Redis default (half the dimensions) |
 | `redis_stack_svs_image` / `redis_stack_svs_tag` | same | `""` / `8.10.3` | Intel build of Redis, used for LVQ / LeanVec |
 | `redis_stack_svs_adhoc_max` | same | `10000` | `REDIS_HYBRID_ADHOC_MAX` for apps |
 | `redis_stack_search_timeout_ms` | same | `10000` | `search-timeout` while SVS is on |
