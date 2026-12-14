@@ -63,6 +63,13 @@ networkPolicy:
 
 resources: {}
 
+# Extra redis-server arguments, e.g. ["--search-timeout", "10000", "--search-on-timeout", "fail"].
+extraArgs: []
+
+# Extra keys for the `<name>-credentials` Secret that tell apps which vector index to create,
+# e.g. {REDIS_VECTOR_ALGORITHM: SVS-VAMANA, REDIS_VECTOR_COMPRESSION: LVQ4x8}. Empty = none.
+vectorSearch: {}
+
 # Placement is left to the scheduler; Toolkit Manager applies workload-class
 # node labels and affinity at the platform layer.
 affinity: {}

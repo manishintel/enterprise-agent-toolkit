@@ -18,10 +18,27 @@ redis_stack_namespace: "redis"
 redis_stack_release_name: "redis"
 redis_stack_image: "redis"
 redis_stack_tag: "8.10.3"
+redis_stack_image_pull_policy: "Always"   # IfNotPresent for an image loaded on the nodes
 # Empty = use the cluster's default StorageClass (provided by the ai-solutions
 # `storage` platform component). Override to pin a specific class.
 redis_stack_storage_class: ""
 redis_stack_persistence_size: "10Gi"
+
+# --- SVS-VAMANA vector search (optional; off by default, nothing changes while off) ---
+# Read docs/reference/redis-svs-vamana.md first: which index and compression fit which data, and the
+# measured results. When on, the toolkit tells apps (keys in the redis-stack-server-credentials Secret)
+# to create SVS-VAMANA indexes, and protects the shared Redis with a search timeout.
+redis_stack_svs_enabled: false
+# Compression the apps are told to use: none | LVQ4x4 | LVQ4x8 | LVQ8 | LeanVec4x8 | LeanVec8x8.
+# "none" runs on the official redis image. LVQ* and LeanVec* need an Intel build of Redis
+# (images/redis-intel-svs, set redis_stack_svs_image) on Intel Xeon with AVX-512.
+redis_stack_svs_compression: "none"
+redis_stack_svs_reduce: 0                 # LeanVec target dimensions; 0 = Redis default (half the dimensions)
+redis_stack_svs_image: ""                 # e.g. <registry>/redis-intel-svs (required for LVQ / LeanVec)
+redis_stack_svs_tag: "8.10.3"
+redis_stack_svs_adhoc_max: 10000          # filters matching up to this many entries: apps use HYBRID_POLICY ADHOC_BF
+redis_stack_search_timeout_ms: 10000      # applied only while SVS is on
+redis_stack_search_on_timeout: "fail"     # fail = a query past the timeout stops; Redis' default "return" ignores it
 
 redis_stack_auth_enabled: true
 redis_stack_password: "{{ lookup('password', '/dev/null length=24 chars=ascii_letters,digits') }}"

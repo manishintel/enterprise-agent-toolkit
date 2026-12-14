@@ -1,55 +1,176 @@
 # SVS-VAMANA Vector Index in Redis — Intel® Agent Toolkit
 
-The shared Redis of the Agent Toolkit is open-source **Redis 8** (`redis_stack_tag`, default `8.10.3`). Redis 8 has three vector index types built in. One of them is **SVS-VAMANA**, the graph index from Intel® [Scalable Vector Search](https://github.com/intel/ScalableVectorSearch).
+The shared Redis of the Agent Toolkit is open-source **Redis 8** (`redis_stack_tag`, default `8.10.3`). Redis 8 has three vector index types built in: `FLAT`, `HNSW` and **`SVS-VAMANA`**, the graph index from Intel® [Scalable Vector Search](https://github.com/intel/ScalableVectorSearch). SVS-VAMANA can also compress the vectors in the index with Intel's **LVQ** and **LeanVec**.
 
-The toolkit does not create any vector index itself. Each agent app picks the index type when it creates its own index. **HNSW stays a good default.** This guide shows when SVS-VAMANA is the better choice and how to use it.
+The toolkit does not create vector indexes itself: each agent app creates its own. The **SVS switch** (`redis_stack_svs_enabled`, off by default) tells apps to use SVS-VAMANA with the compression you choose, and protects the shared Redis with a search timeout.
 
-- [Which index to choose](#which-index-to-choose)
-- [Create an SVS-VAMANA index](#create-an-svs-vamana-index)
-- [Search an SVS-VAMANA index](#search-an-svs-vamana-index)
-- [Settings](#settings)
+- [Turn SVS on](#turn-svs-on)
+- [Which index and compression to choose](#which-index-and-compression-to-choose)
 - [Measured results](#measured-results)
+- [Filtered search: set the hybrid policy](#filtered-search-set-the-hybrid-policy)
+- [Create and search an SVS-VAMANA index](#create-and-search-an-svs-vamana-index)
+- [Settings](#settings)
+- [Upgrade from Redis Stack 7.4](#upgrade-from-redis-stack-74)
 - [Limits](#limits)
 
-## Which index to choose
+## Turn SVS on
 
-| Index | Pick it when | Keep in mind |
-|---|---|---|
-| `FLAT` | Small data (a few thousand vectors), or each search is filtered to a small part of the data (for example one user's memories) | Exact results. Every search reads all matching vectors |
-| `HNSW` | General use. This is the right default for most agents | No compression |
-| `SVS-VAMANA` | You need the highest accuracy (recall about 0.995 at large search windows), or each agent holds about 10,000 memories or more | Builds a little slower than HNSW at small sizes. Same memory as HNSW |
-| `SVS-VAMANA` + `COMPRESSION LVQ8` | Memory is the cost: the index is about **73% smaller** | On open-source Redis this becomes 8-bit scalar compression (`GlobalSQ8`, see [Limits](#limits)). Accuracy stops near 0.98. On small data it is slower than plain SVS-VAMANA |
+Set the switch in `env/<name>/config.agent-toolkit.yaml` and install the layer again:
 
-In an agent, one memory search takes a few milliseconds, while one LLM turn takes seconds. So the index type rarely changes how long an agent task takes. It matters when agents search a lot (many searches per turn), memory is large (10,000+ memories per agent), many agents run at once, and the LLM is fast.
-
-## Create an SVS-VAMANA index
-
-Get the Redis URL from the toolkit's Secret (see [Backend connections](backend-connections.md#redis)):
+```yaml
+redis_stack_svs_enabled: true
+redis_stack_svs_compression: "none"     # none | LVQ4x4 | LVQ4x8 | LVQ8 | LVQ4 | LeanVec4x8 | LeanVec8x8
+```
 
 ```bash
-export REDIS_URL=$(kubectl get secret redis-stack-server-credentials -n redis \
-  -o jsonpath='{.data.REDIS_URL}' | base64 -d)
+./toolkit_manager.sh install agent-toolkit
+./toolkit_manager.sh validate agent-toolkit
+```
+
+When the switch is on, the toolkit:
+
+1. adds these keys to the `redis-stack-server-credentials` Secret, next to `REDIS_URL`, for apps that create vector indexes:
+
+   | Key | Example | Meaning |
+   |---|---|---|
+   | `REDIS_VECTOR_ALGORITHM` | `SVS-VAMANA` | Index type to create |
+   | `REDIS_VECTOR_COMPRESSION` | `LVQ4x8` | `COMPRESSION` to set; `none` = no compression |
+   | `REDIS_VECTOR_REDUCE` | `384` | LeanVec `REDUCE`; only present when `redis_stack_svs_reduce` is set |
+   | `REDIS_HYBRID_ADHOC_MAX` | `10000` | Filters that match up to this many entries should use `HYBRID_POLICY ADHOC_BF` ([why](#filtered-search-set-the-hybrid-policy)) |
+
+2. starts Redis with `--search-timeout 10000 --search-on-timeout fail`, so one runaway query cannot block the shared Redis ([why](#filtered-search-set-the-hybrid-policy));
+3. for LVQ / LeanVec: runs the Intel build of Redis, only on Intel Xeon nodes with AVX-512, and stops the install if there is no such node;
+4. checks in `validate` that the timeout settings are in place and that Redis really uses the requested compression.
+
+Existing indexes are not changed. An app picks up the keys when it creates an index; to move an existing index, drop it without its data (`FT.DROPINDEX <name>`, no `DD`) and create it again.
+
+Turning the switch off again removes the keys and the timeout settings and goes back to the official image. Indexes created with LVQ / LeanVec keep that compression in their definition; on the official image Redis serves them with 8-bit scalar compression (`GlobalSQ8`).
+
+### LVQ and LeanVec: build the Intel image
+
+The official `redis` image has SVS-VAMANA, but it has no Intel compression library: `COMPRESSION LVQ*` / `LeanVec*` quietly become 8-bit scalar compression (`GlobalSQ8`). LVQ and LeanVec need Redis built with `BUILD_INTEL_SVS_OPT=yes`. Build that image once and push it to a registry your cluster can pull from:
+
+```bash
+cd images/redis-intel-svs
+docker build -t <registry>/redis-intel-svs:8.10.3 .
+docker push <registry>/redis-intel-svs:8.10.3
+```
+
+```yaml
+redis_stack_svs_enabled: true
+redis_stack_svs_compression: "LVQ4x8"              # or LeanVec4x8, LeanVec8x8, ...
+redis_stack_svs_image: "<registry>/redis-intel-svs"
+redis_stack_svs_tag: "8.10.3"
+```
+
+The build downloads Intel's prebuilt SVS library. Redis states that a Redis built with it may be used only under **RSALv2** (not AGPLv3 or SSPLv1); see [`images/redis-intel-svs/NOTICE`](../../images/redis-intel-svs/NOTICE). LVQ and LeanVec run on Intel® Xeon® processors with AVX-512; on other CPUs Redis falls back to `GlobalSQ8`.
+
+## Which index and compression to choose
+
+| Your data | Use | Why (measured, see below) |
+|---|---|---|
+| Up to about 10,000 vectors | Any index, `FLAT` is fine | All index types take about 1–2 ms. SVS compression only starts after about 10,240 vectors (training threshold) |
+| About 20,000 vectors or more | A graph index: `HNSW` or `SVS-VAMANA` | `FLAT` grows with the data (274 ms at 1M vectors); graph indexes stay at about 1–3 ms up to 10M |
+| Large data where memory matters | `SVS-VAMANA` + LVQ or LeanVec (Intel image, Xeon) | About 62–68% less index memory than HNSW, at about the same speed |
+| Large data, official image only | `HNSW` or plain `SVS-VAMANA` | `GlobalSQ8` (the official image's compression) did not reach recall 0.95 from 100,000 vectors up |
+
+**Which compression:** Intel's selection guide ([Similarity Search Optimization Guides](https://github.com/intel/optimization-zone/blob/main/software/similarity-search/README.md), and its [Redis guide](https://github.com/intel/optimization-zone/blob/main/software/similarity-search/redis/README.md)) gives the rule of thumb: **fewer than 768 dimensions → LVQ** (LVQ4x4, LVQ4x8 or LVQ8), **768 dimensions or more → LeanVec** (LeanVec4x8 or LeanVec8x8). Our measurements on one Xeon 6 server, with Redis' default build settings:
+
+- **1536 dimensions** (OpenAI ada-002), 1M vectors: LeanVec4x8 (`REDUCE 384`) was faster than LVQ4x8 with a smaller index (1.42 ms vs 1.57 ms, 1.8 GB vs 2.3 GB) at recall 0.95.
+- **768 dimensions** (Cohere), 1M and 10M vectors: LVQ4x8 kept recall 0.979–0.981. LeanVec4x8 and LeanVec8x8 (`REDUCE 384`, the default) peaked at 0.942–0.963 within search window 320; reducing further (`REDUCE 192`) lowered recall to 0.875.
+
+Check recall on your own data before you choose. If LeanVec recall is too low, Intel's Redis guide lists the steps: a larger `SEARCH_WINDOW_SIZE`, a larger `REDUCE`, a higher `TRAINING_THRESHOLD` (20,000–50,000), LeanVec8x8, or a larger `GRAPH_MAX_DEGREE`.
+
+**SVS-VAMANA without compression** gave the highest recall (0.985 at 10M) but was not faster than HNSW in our tests (10M: 2.76 ms vs 1.99 ms per search).
+
+## Measured results
+
+Intel® Xeon® 6 (6783P-C), one node, Redis 8.10.3 with 16 CPUs and 16 search workers per Redis, Python client on the same host. Datasets: [VectorDBBench](https://github.com/zilliztech/VectorDBBench) Cohere (768-d, up to 10M vectors) and OpenAI (1536-d, up to 5M), with recall@10 measured against exact answers for every size. 100k and 1M are the median of 3 runs; other sizes are 1 run. Each chart has its values in a table under it.
+
+![Search time by number of vectors](../assets/redis-svs/1_search_time_by_size.png)
+
+![Searches per second by number of vectors](../assets/redis-svs/2_searches_per_second_by_size.png)
+
+![Vector index memory by number of vectors](../assets/redis-svs/3_index_memory_by_size.png)
+
+![Best recall by number of vectors](../assets/redis-svs/4_best_recall_by_size.png)
+
+**Writes, restart and correctness** (1M vectors, 768-d):
+
+| Index | New entries per second (until indexed) | Restart (`DEBUG RELOAD`) | After restart | Deleted entries returned | Updated entries found |
+|---|---|---|---|---|---|
+| SVS-VAMANA | 4,000 | 213 s | same documents and compression | 0 / 300 | 300 / 300 |
+| SVS-VAMANA + LVQ4x8 | 6,667 | 139 s | same documents and compression | 0 / 300 | 300 / 300 |
+
+A restart rebuilds the graph: plan for minutes of loading at 1M vectors and more.
+
+**In a real agent** (LLM on CPU, about 16 s per turn), memory search was under 0.2% of task time with every index type, even with 100,000 memories per user. The index type matters when agents search a lot, memory is large, many agents run at once and the LLM is fast.
+
+## Filtered search: set the hybrid policy
+
+A filtered vector search (`(@user_id:{alice})=>[KNN 4 @embedding $vec]`) runs in one of two ways:
+
+- `ADHOC_BF`: compare the query with only the entries that match the filter;
+- `BATCHES`: walk the graph and keep the entries that match the filter.
+
+Redis 8.10.3 picks one with fixed limits in its vector library (`preferAdHocSearch` in `VecSim/algorithms/svs/svs.h`):
+
+| Filter matches | Redis picks `ADHOC_BF` when | Otherwise |
+|---|---|---|
+| under 7% of the index | the index has fewer than 750,000 vectors | `BATCHES` |
+| 7% – 21% | the index has fewer than 75,000 vectors, or `k` > 12 | `BATCHES` |
+| over 21% | the index has fewer than 75,000 vectors | `BATCHES` |
+
+From 750,000 vectors on, a filter that matches only a few entries makes Redis walk the whole graph:
+
+![Filter matching 1 entry](../assets/redis-svs/5_filter_one_entry_by_size.png)
+
+While such a query runs, Redis answers no other command. With Redis' default `search-on-timeout return`, the query `TIMEOUT` is not applied to it (a 5 s timeout let it run 44.8 s); with `search-on-timeout fail` it stops at the timeout (5.1 s, `SEARCH_TIMEOUT` error). That is why the switch sets `fail` and a 10 s timeout.
+
+**Rule for apps** (measured up to 10M vectors):
+
+- the filter matches **up to `REDIS_HYBRID_ADHOC_MAX` entries (default 10,000)** → add `HYBRID_POLICY ADHOC_BF`: under 3 ms with exact results at every size we tested;
+- otherwise → `HYBRID_POLICY BATCHES` with a larger window (`SEARCH_WINDOW_SIZE` 160 or more): at window 80, recall was 0.91–0.95 for filters matching 1–21% of a large index.
+
+```
+FT.SEARCH agent_memory "(@user_id:{alice})=>[KNN 4 @embedding $vec HYBRID_POLICY ADHOC_BF AS score]" PARAMS 2 vec "<bytes>" RETURN 2 text score SORTBY score DIALECT 2
+```
+
+`HYBRID_POLICY ADHOC_BF` together with `EF_RUNTIME` is rejected on an HNSW index (`SEARCH_ADHOC_EF_RUNTIME_IRRELEVANT`); on SVS-VAMANA, `SEARCH_WINDOW_SIZE` is accepted with it.
+
+## Create and search an SVS-VAMANA index
+
+Get the Redis URL and the vector settings from the toolkit's Secret (see [Backend connections](backend-connections.md#redis)):
+
+```bash
+S=redis-stack-server-credentials
+export REDIS_URL=$(kubectl get secret $S -n redis -o jsonpath='{.data.REDIS_URL}' | base64 -d)
+export REDIS_VECTOR_COMPRESSION=$(kubectl get secret $S -n redis -o jsonpath='{.data.REDIS_VECTOR_COMPRESSION}' | base64 -d)
 ```
 
 ### With redis-cli
 
-```bash
-redis-cli -u "$REDIS_URL"    # or: kubectl exec -it -n redis redis-stack-server-0 -- sh -c 'redis-cli -a "$REDIS_PASSWORD" --no-auth-warning'
 ```
-
-```
-# Plain SVS-VAMANA: 768-dimension vectors, cosine distance, filter by user
+# SVS-VAMANA, 768-dimension vectors, cosine distance, filter by user
 FT.CREATE agent_memory ON HASH PREFIX 1 memory: SCHEMA user_id TAG text TEXT embedding VECTOR SVS-VAMANA 6 TYPE FLOAT32 DIM 768 DISTANCE_METRIC COSINE
 
-# Same, with compression (about 73% smaller index)
-FT.CREATE agent_memory ON HASH PREFIX 1 memory: SCHEMA user_id TAG text TEXT embedding VECTOR SVS-VAMANA 8 TYPE FLOAT32 DIM 768 DISTANCE_METRIC COSINE COMPRESSION LVQ8
+# Same, with compression (LVQ / LeanVec need the Intel image)
+FT.CREATE agent_memory ON HASH PREFIX 1 memory: SCHEMA user_id TAG text TEXT embedding VECTOR SVS-VAMANA 8 TYPE FLOAT32 DIM 768 DISTANCE_METRIC COSINE COMPRESSION LVQ4x8
 ```
 
-The number after `SVS-VAMANA` is the count of the words that follow it (`6` or `8` above). Check the index with `FT.INFO agent_memory`: it shows `algorithm SVS-VAMANA`, and `compression NO` or `compression GlobalSQ8`.
+The number after `SVS-VAMANA` is the count of the words that follow it (`6` or `8` above). `FT.INFO agent_memory` shows `algorithm SVS-VAMANA` and the compression Redis really uses (`GlobalSQ8` means the Intel library is missing).
+
+The search is the same as for HNSW. Only the tuning option has another name: `SEARCH_WINDOW_SIZE` instead of `EF_RUNTIME` (`EF_RUNTIME` on an SVS-VAMANA index returns an error):
+
+```
+FT.SEARCH agent_memory "*=>[KNN 4 @embedding $vec SEARCH_WINDOW_SIZE 80 AS score]" PARAMS 2 vec "<bytes>" RETURN 2 text score SORTBY score DIALECT 2
+```
+
+In our tests, windows of 80–160 reached recall 0.95 at 1M–10M vectors; small indexes need less.
 
 ### With RedisVL (Python)
 
-[RedisVL](https://github.com/redis/redis-vl-python) 0.33 and later support SVS-VAMANA (`pip install redisvl`). Set `algorithm` to `svs-vamana`:
+[RedisVL](https://github.com/redis/redis-vl-python) supports SVS-VAMANA from 0.11.0 (`pip install redisvl`); the results above used 0.34.0:
 
 ```python
 import os
@@ -57,73 +178,49 @@ import numpy as np
 from redisvl.index import SearchIndex
 from redisvl.query import VectorQuery
 
+attrs = {"algorithm": "svs-vamana", "dims": 768, "distance_metric": "cosine", "datatype": "float32"}
+if os.environ.get("REDIS_VECTOR_COMPRESSION", "none") != "none":
+    attrs["compression"] = os.environ["REDIS_VECTOR_COMPRESSION"]
 schema = {
     "index": {"name": "agent_memory", "prefix": "memory", "storage_type": "hash"},
-    "fields": [
-        {"name": "user_id", "type": "tag"},
-        {"name": "text", "type": "text"},
-        {
-            "name": "embedding",
-            "type": "vector",
-            "attrs": {
-                "algorithm": "svs-vamana",
-                "dims": 768,
-                "distance_metric": "cosine",
-                "datatype": "float32",
-                # Optional: about 73% smaller index (8-bit scalar compression on open-source Redis)
-                # "compression": "LVQ8",
-            },
-        },
-    ],
+    "fields": [{"name": "user_id", "type": "tag"}, {"name": "text", "type": "text"},
+               {"name": "embedding", "type": "vector", "attrs": attrs}],
 }
-
 index = SearchIndex.from_dict(schema, redis_url=os.environ["REDIS_URL"])
-index.create(overwrite=True)
+index.create(overwrite=False)
 
 vec = np.random.rand(768).astype(np.float32)
 index.load([{"user_id": "alice", "text": "Prefers email updates", "embedding": vec.tobytes()}])
-
-query = VectorQuery(
-    vector=vec.tolist(),
-    vector_field_name="embedding",
-    return_fields=["text"],
-    num_results=4,
-    search_window_size=40,  # SVS-VAMANA only; larger = more accurate, slower
-)
+query = VectorQuery(vector=vec.tolist(), vector_field_name="embedding", return_fields=["text"],
+                    num_results=4, search_window_size=80)
 print(index.query(query))
 ```
 
-To move an existing app from HNSW to SVS-VAMANA, create the index with the new type under the same name before the app starts. Apps that reuse an existing index then use it with no code change. To change an index that already exists, drop it (`FT.DROPINDEX <name>`, without `DD`, keeps the data) and create it again; Redis indexes the stored data again.
-
-## Search an SVS-VAMANA index
-
-The search is the same as for HNSW. Only the tuning option has another name: `SEARCH_WINDOW_SIZE` instead of `EF_RUNTIME`. `EF_RUNTIME` on an SVS-VAMANA index returns an error.
-
-```
-# Top 4 memories of one user; $vec is the query embedding as raw float32 bytes
-FT.SEARCH agent_memory "(@user_id:{alice})=>[KNN 4 @embedding $vec SEARCH_WINDOW_SIZE 40 AS score]" PARAMS 2 vec "<bytes>" RETURN 2 text score SORTBY score DIALECT 2
-```
-
-A window of about 40 gave recall 0.95–0.97 in our tests. Use 80–160 when accuracy matters more than speed.
+RedisVL 0.34.0 reads a compressed index back with the wrong compression name (`GlobalSQ8` reads as `lvq4x4`). An app that compares the schema before it reuses an index may then create a new, empty index; create with `overwrite=False` and reuse the existing index without that comparison.
 
 ## Settings
 
 | Setting | Where | Default | What it does |
 |---|---|---|---|
-| `redis_stack_image` | `env/<name>/config.agent-toolkit.yaml` | `redis` | Redis image |
-| `redis_stack_tag` | `env/<name>/config.agent-toolkit.yaml` | `8.10.3` | Redis version. SVS-VAMANA needs **8.2 or later** |
+| `redis_stack_svs_enabled` | `env/<name>/config.agent-toolkit.yaml` | `false` | The SVS switch |
+| `redis_stack_svs_compression` | same | `none` | Compression apps are told to use |
+| `redis_stack_svs_reduce` | same | `0` | LeanVec `REDUCE`; `0` = Redis default (half the dimensions) |
+| `redis_stack_svs_image` / `redis_stack_svs_tag` | same | `""` / `8.10.3` | Intel build of Redis, used for LVQ / LeanVec |
+| `redis_stack_svs_adhoc_max` | same | `10000` | `REDIS_HYBRID_ADHOC_MAX` for apps |
+| `redis_stack_search_timeout_ms` | same | `10000` | `search-timeout` while SVS is on |
+| `redis_stack_search_on_timeout` | same | `fail` | `search-on-timeout` while SVS is on |
+| `redis_stack_image` / `redis_stack_tag` | same | `redis` / `8.10.3` | Redis image while SVS is off or without LVQ / LeanVec. SVS-VAMANA needs **8.2 or later** |
+| `redis_stack_image_pull_policy` | same | `Always` | Image pull policy; `IfNotPresent` for an image loaded on the nodes instead of a registry |
 | `GRAPH_MAX_DEGREE` | `FT.CREATE` | `32` | Links per vector in the graph. Higher = more accurate, more memory |
 | `CONSTRUCTION_WINDOW_SIZE` | `FT.CREATE` | `200` | Search window while building. Higher = better graph, slower build |
-| `COMPRESSION` | `FT.CREATE` | none | `LVQ8`, `LVQ4x8` and others. Becomes `GlobalSQ8` on open-source Redis |
+| `TRAINING_THRESHOLD` | `FT.CREATE` | `10240` | Vectors used to learn the compression; below it the index behaves like FLAT |
 | `SEARCH_WINDOW_SIZE` | `FT.CREATE` or the query | `10` | Search window. Higher = more accurate, slower |
 
-RedisVL uses its own build defaults (`graph_max_degree` 40, `construction_window_size` 250, `search_window_size` 20) unless you set them.
+RedisVL uses its own build defaults (`graph_max_degree` 40, `construction_window_size` 250, `search_window_size` 20) unless you set them. Redis 8.10 searches with 16 worker threads by default (fewer if Redis sees fewer CPU cores); check with `CONFIG GET search-workers`.
 
-Redis 8.10 searches with 16 worker threads by default (fewer if Redis sees fewer CPU cores). Check with `CONFIG GET search-workers`.
+## Upgrade from Redis Stack 7.4
 
-After a change to `redis_stack_image` or `redis_stack_tag`, upgrade Redis alone. Data is kept.
-
-**Before you upgrade from Redis Stack 7.4: storage permissions.** Redis 8 runs as UID 999; Redis Stack 7.4 ran as root. Redis 8 must be able to read the old data (`dump.rdb`) and write to its data folder. Storage that applies the pod's `fsGroup` (local-path, Ceph, and the toolkit's own NFS) needs nothing. For other storage, check first:
+**Storage permissions.** Redis 8 runs as UID 999; Redis Stack 7.4 ran as root. Redis 8 must be able to read the old data (`dump.rdb`) and write to its data folder. Storage that applies the pod's `fsGroup` (local-path, Ceph, and the toolkit's own NFS) needs nothing. For other storage, check first:
 
 ```bash
 kubectl exec -n redis redis-stack-server-0 -- ls -lan /data
@@ -138,14 +235,7 @@ kubectl get pv "$PV" -o jsonpath='{.spec.hostPath.path}{.spec.csi.volumeAttribut
 sudo chown -R 999:999 <that folder>          # on that node or on the NFS server
 ```
 
-The upgrade below starts Redis again.
-
-```bash
-./es_auto_installer.sh install redis_stack --only
-./es_auto_installer.sh validate redis_stack --only    # includes an SVS-VAMANA check
-```
-
-After the upgrade, check that Redis can save:
+Then install and validate the layer again (`./toolkit_manager.sh install agent-toolkit`, `./toolkit_manager.sh validate agent-toolkit`) and check that Redis can save:
 
 ```bash
 kubectl exec -n redis redis-stack-server-0 -- sh -c \
@@ -153,53 +243,10 @@ kubectl exec -n redis redis-stack-server-0 -- sh -c \
 # rdb_last_bgsave_status:ok
 ```
 
-## Measured results
-
-Intel® Xeon® 6 (6783P-C), single-node cluster, Redis 8.10.3 with 16 search threads, toolkit Redis role. 100,000 DBpedia texts embedded with `BAAI/bge-base-en-v1.5` (768 dimensions), 1,000 held-out queries, Python client, single runs.
-
-**Search over all data, search window 40, 32 clients:**
-
-| Index | Recall@10 | p50 latency | Searches per second | Index memory | Build time |
-|---|---|---|---|---|---|
-| FLAT | 1.000 | 29.4 ms | 685 | 299 MB | 3 s |
-| HNSW (M 16, EF_CONSTRUCTION 200) | 0.950 | 1.5 ms | 45,687 | 327 MB | 15 s |
-| SVS-VAMANA | 0.966 | 1.8 ms | 40,314 | 308 MB | 14 s |
-| SVS-VAMANA + LVQ8 (`GlobalSQ8`) | 0.959 | 1.6 ms | 46,967 | **89 MB** | 10 s |
-
-**High accuracy, search window 160, 32 clients:**
-
-| Index | Recall@10 | Searches per second |
-|---|---|---|
-| HNSW | 0.992 | 29,312 |
-| SVS-VAMANA | **0.995** | 17,083 |
-| SVS-VAMANA + LVQ8 (`GlobalSQ8`) | 0.985 | 27,059 |
-
-**Search inside one user (1% of the data):** all index types gave about the same speed (28,600–38,600 searches per second), and FLAT was exact. SVS-VAMANA + LVQ8 recall was 0.989 instead of 1.000.
-
-**By memory size per agent** (same data, the agent's real filtered query):
-
-| Memories per agent | SVS-VAMANA vs HNSW |
-|---|---|
-| 1,000 | Same within a few ms |
-| 10,000 | 42–46% faster per search, 70–91% more searches per second |
-| 100,000 | 32% faster at 256 searches at once; about the same at lower load |
-
-**In a real agent** (LLM on CPU, about 16 s per turn), memory search was under 0.2% of task time with every index type, even with 100,000 memories per user.
-
-**Redis Stack 7.4 compared with Redis 8.10.3** (100,000 × 768-d vectors, `BAAI/bge-base-en-v1.5`, search window 40, 32 clients):
-
-| Redis and index | Recall@10 | Searches per second | Index memory | Build time |
-|---|---|---|---|---|
-| Redis Stack 7.4.7, HNSW (before this upgrade) | 0.949 | 6,460 | 329 MB | 52 s |
-| Redis 8.10.3, HNSW | 0.950 | 45,687 | 327 MB | 15 s |
-| Redis 8.10.3, SVS-VAMANA | 0.966 | 40,314 | 308 MB | 14 s |
-| Redis 8.10.3, SVS-VAMANA + LVQ8 (`GlobalSQ8`) | 0.959 | 46,967 | 89 MB | 10 s |
-
-With the same index (HNSW), the upgrade alone gives about **7× more searches per second** (6,460 → 45,687) and **3.5× faster index builds** (52 s → 15 s), mostly from Redis 8.10's 16 search threads (the default). Switching to SVS-VAMANA with compression also cuts index memory by **about 73%** (327 MB → 89 MB) and builds in 10 s.
-
 ## Limits
 
-- **Intel LVQ and LeanVec compression are not in open-source Redis.** The official `redis` image has no Intel compression library. When you ask for `COMPRESSION LVQ8` (or another LVQ type), Redis uses 8-bit scalar compression (`GlobalSQ8`) instead. It saves the same memory but reaches lower accuracy (about 0.98 at most). Intel LVQ and LeanVec need a Redis built with Intel's library (`BUILD_INTEL_SVS_OPT=yes`), which uses Redis under the RSALv2 licence. The Agent Toolkit does not ship that build.
-- **SVS-VAMANA does not make Redis faster in general.** Above about 45,000 searches per second, the limit was most likely Redis's main thread or the test client, not the index.
+- **LVQ and LeanVec are not in the official image.** They need the Intel build (`images/redis-intel-svs`, used under RSALv2) and an Intel Xeon CPU with AVX-512. Elsewhere Redis uses `GlobalSQ8` without an error; `validate` reports it.
+- **SVS-VAMANA does not make Redis faster in general.** At the same recall it was about as fast as HNSW with LVQ4x8, and slower without compression. Its gain is memory, and accuracy at high search windows.
+- **A restart reloads the graph**, which takes minutes at 1M+ vectors.
 - **Only on Redis 8.2 or later.** On an older Redis, `FT.CREATE` with `SVS-VAMANA` fails with `Bad arguments for vector similarity algorithm`.
-- **Results come from one dataset on one machine.** Measure with your own data before you switch.
+- **Measured on one Intel Xeon 6 server with one client host**, two datasets, mostly single runs; LeanVec at 768 dimensions with default settings only. Measure with your own data before you switch.

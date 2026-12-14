@@ -50,11 +50,18 @@ spec:
             - name: db
               containerPort: {{ .Values.port }}
               protocol: TCP
-          {{- if .Values.auth.enabled }}
+          {{- if or .Values.auth.enabled .Values.extraArgs }}
           # The redis image passes these to redis-server; Kubernetes expands $(REDIS_PASSWORD).
           args:
+            {{- if .Values.auth.enabled }}
             - "--requirepass"
             - "$(REDIS_PASSWORD)"
+            {{- end }}
+            {{- range .Values.extraArgs }}
+            - {{ . | quote }}
+            {{- end }}
+          {{- end }}
+          {{- if .Values.auth.enabled }}
           env:
             - name: REDIS_PASSWORD
               valueFrom:

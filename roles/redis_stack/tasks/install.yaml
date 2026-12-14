@@ -57,6 +57,86 @@
     wait: true
   when: ((_redis_release.status | default({}, true)).status | default('') | lower) == 'failed'
 
+# --- SVS-VAMANA switch (redis_stack_svs_*). While it is off these facts keep the release as before. ---
+- name: "redis_stack | SVS | Resolve settings"
+  ansible.builtin.set_fact:
+    _svs_on: "{{ redis_stack_svs_enabled | bool }}"
+    _svs_comp: "{{ redis_stack_svs_compression | default('none') | string }}"
+    _svs_intel: >-
+      {{ (redis_stack_svs_enabled | bool)
+         and (redis_stack_svs_compression | default('none') | string) is match('^(LVQ|LeanVec)') }}
+
+- name: "redis_stack | SVS | Check the compression name"
+  ansible.builtin.assert:
+    that: _svs_comp in ['none', 'LVQ4x4', 'LVQ4x8', 'LVQ8', 'LVQ4', 'LeanVec4x8', 'LeanVec8x8']
+    fail_msg: >-
+      redis_stack_svs_compression is '{{ _svs_comp }}'; use none, LVQ4x4, LVQ4x8, LVQ8, LVQ4, LeanVec4x8 or LeanVec8x8.
+    quiet: true
+  when: _svs_on | bool
+
+- name: "redis_stack | SVS | Require the Intel image for LVQ / LeanVec"
+  ansible.builtin.assert:
+    that: redis_stack_svs_image | default('') | length > 0
+    fail_msg: >-
+      redis_stack_svs_compression={{ _svs_comp }} needs an Intel build of Redis: build images/redis-intel-svs,
+      push it to your registry and set redis_stack_svs_image (and redis_stack_svs_tag). On the official redis
+      image Redis would silently use GlobalSQ8 instead. Or set redis_stack_svs_compression: none.
+    quiet: true
+  when: _svs_intel | bool
+
+- name: "redis_stack | SVS | Check the timeout settings"
+  ansible.builtin.assert:
+    that:
+      - redis_stack_search_on_timeout in ['fail', 'return']
+      - (redis_stack_search_timeout_ms | int) > 0
+      - (redis_stack_svs_reduce | int) >= 0
+    fail_msg: >-
+      redis_stack_search_on_timeout must be fail or return, redis_stack_search_timeout_ms a positive number of
+      milliseconds, and redis_stack_svs_reduce 0 or more.
+    quiet: true
+  when: _svs_on | bool
+
+# LVQ / LeanVec run only on Intel CPUs with AVX-512; elsewhere Redis silently uses 8-bit scalar compression.
+- name: "redis_stack | SVS | Find Intel Xeon nodes with AVX-512 (NFD labels)"
+  kubernetes.core.k8s_info:
+    kind: Node
+    label_selectors:
+      - feature.node.kubernetes.io/cpu-model.vendor_id=Intel
+      - feature.node.kubernetes.io/cpu-cpuid.AVX512F=true
+  register: _svs_nodes
+  when: _svs_intel | bool
+
+- name: "redis_stack | SVS | Require an Intel Xeon node for LVQ / LeanVec"
+  ansible.builtin.assert:
+    that: (_svs_nodes.resources | default([]) | length) > 0
+    fail_msg: >-
+      redis_stack_svs_compression={{ _svs_comp }} needs an Intel Xeon node with AVX-512, and no node carries
+      the labels feature.node.kubernetes.io/cpu-model.vendor_id=Intel and cpu-cpuid.AVX512F=true
+      (Node Feature Discovery). Use redis_stack_svs_compression: none, or add such a node.
+    quiet: true
+  when: _svs_intel | bool
+
+- name: "redis_stack | SVS | Build the chart values"
+  ansible.builtin.set_fact:
+    _redis_image: "{{ redis_stack_svs_image if _svs_intel | bool else redis_stack_image }}"
+    _redis_tag: "{{ redis_stack_svs_tag if _svs_intel | bool else redis_stack_tag }}"
+    _redis_extra_args: >-
+      {{ ['--search-timeout', redis_stack_search_timeout_ms | string,
+          '--search-on-timeout', redis_stack_search_on_timeout] if _svs_on | bool else [] }}
+    _redis_vector_keys: >-
+      {{ ({'REDIS_VECTOR_ALGORITHM': 'SVS-VAMANA',
+           'REDIS_VECTOR_COMPRESSION': _svs_comp,
+           'REDIS_HYBRID_ADHOC_MAX': redis_stack_svs_adhoc_max | string}
+          | combine({'REDIS_VECTOR_REDUCE': redis_stack_svs_reduce | string}
+                    if (redis_stack_svs_reduce | int) > 0 else {}))
+         if _svs_on | bool else {} }}
+    _redis_affinity: >-
+      {{ {'nodeAffinity': {'requiredDuringSchedulingIgnoredDuringExecution': {'nodeSelectorTerms': [
+           {'matchExpressions': [
+             {'key': 'feature.node.kubernetes.io/cpu-model.vendor_id', 'operator': 'In', 'values': ['Intel']},
+             {'key': 'feature.node.kubernetes.io/cpu-cpuid.AVX512F', 'operator': 'In', 'values': ['true']}]}]}}}
+         if _svs_intel | bool else {} }}
+
 - name: "redis_stack | Install via Helm"
   kubernetes.core.helm:
     name: "{{ redis_stack_release_name }}"
@@ -67,8 +147,12 @@
     timeout: "10m0s"
     values:
       image:
-        repository: "{{ redis_stack_image }}"
-        tag: "{{ redis_stack_tag }}"
+        repository: "{{ _redis_image }}"
+        tag: "{{ _redis_tag }}"
+        pullPolicy: "{{ redis_stack_image_pull_policy }}"
+      extraArgs: "{{ _redis_extra_args }}"
+      vectorSearch: "{{ _redis_vector_keys }}"
+      affinity: "{{ _redis_affinity }}"
       persistence:
         storageClassName: "{{ redis_stack_storage_class }}"
         size: "{{ redis_stack_persistence_size }}"
@@ -105,6 +189,7 @@
 - name: "redis_stack | Install complete"
   ansible.builtin.debug:
     msg:
-      - "Redis {{ redis_stack_tag }} deployed in namespace '{{ redis_stack_namespace }}'"
+      - "Redis {{ _redis_tag }} ({{ _redis_image }}) deployed in namespace '{{ redis_stack_namespace }}'"
+      - "SVS-VAMANA switch: {{ ('on, compression ' ~ _svs_comp) if _svs_on | bool else 'off' }}"
       - "In-cluster URL: redis://default:<password>@redis-stack-server.{{ redis_stack_namespace }}.svc.cluster.local:6379"
       - "Credentials Secret: redis-stack-server-credentials (keys: REDIS_PASSWORD, REDIS_URL)"

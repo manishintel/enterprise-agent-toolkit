@@ -1,0 +1,15 @@
+redis-intel-svs: Redis 8.10.3 with Intel SVS optimisations (BUILD_INTEL_SVS_OPT=yes)
+
+This image combines:
+- Redis 8.10.3 (https://github.com/redis/redis). Redis is offered under a choice of licences
+  (RSALv2, SSPLv1, AGPLv3); see redis-LICENSE.txt.
+- The Intel Scalable Vector Search (SVS) library, downloaded as a prebuilt binary during the Redis build.
+  It is licensed under the Intel Simplified Software License; see the SVS licence files in this folder
+  (named after the folder they come from; they include the licences of libraries SVS ships with)
+  and https://github.com/intel/ScalableVectorSearch.
+
+Redis states that a Redis built with these Intel binaries may be used only under RSALv2, not under
+AGPLv3 or SSPLv1 (https://github.com/redis/redis, "Running Redis with the Query Engine and optional
+proprietary Intel SVS-VAMANA optimisations"). By building or running this image you use Redis under RSALv2.
+
+The Dockerfile itself is part of Intel(R) AI for Enterprise Agent Toolkit and is licensed under Apache-2.0.

@@ -4,7 +4,7 @@ apiVersion: v2
 name: redis
 description: Standalone Redis 8 (search, JSON, SVS-VAMANA vector index) for shared use by agentic workloads
 type: application
-version: 0.3.0
+version: 0.4.0
 appVersion: "8.10.3"
 keywords:
   - redis
