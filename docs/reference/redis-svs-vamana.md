@@ -151,6 +151,8 @@ Get the Redis URL and the vector settings from the toolkit's Secret (see [Backen
 S=redis-stack-server-credentials
 export REDIS_URL=$(kubectl get secret $S -n redis -o jsonpath='{.data.REDIS_URL}' | base64 -d)
 export REDIS_VECTOR_COMPRESSION=$(kubectl get secret $S -n redis -o jsonpath='{.data.REDIS_VECTOR_COMPRESSION}' | base64 -d)
+# Only present for LeanVec with redis_stack_svs_reduce set; empty otherwise.
+export REDIS_VECTOR_REDUCE=$(kubectl get secret $S -n redis -o jsonpath='{.data.REDIS_VECTOR_REDUCE}' | base64 -d)
 ```
 
 ### With redis-cli
