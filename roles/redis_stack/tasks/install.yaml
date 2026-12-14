@@ -152,7 +152,8 @@
 - name: "redis_stack | SVS | Check that an Intel AVX-512 node can use the volume"
   vars:
     _terms: >-
-      {{ (_svs_pv.resources | default([{}]))[0].spec.nodeAffinity.required.nodeSelectorTerms
+      {{ ((_svs_pv.resources[0].spec.nodeAffinity.required | default({}, true)).nodeSelectorTerms
+          | default([], true))
          if ((_svs_pv.resources | default([])) | length > 0
              and ((_svs_pv.resources[0].spec | default({})).nodeAffinity | default(none)) is not none)
          else [] }}
