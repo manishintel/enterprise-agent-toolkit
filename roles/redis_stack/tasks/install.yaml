@@ -115,17 +115,37 @@
     label_selectors:
       - feature.node.kubernetes.io/cpu-model.vendor_id=Intel
       - feature.node.kubernetes.io/cpu-cpuid.AVX512F=true
-  register: _svs_nodes
+  register: _svs_nodes_all
+  when: _svs_intel | bool
+
+# Only nodes that can take the Redis pod now: not cordoned, and no NoSchedule / NoExecute taint other than
+# the control-plane taints the chart tolerates (charts/redis-stack/values.yaml tolerations).
+- name: "redis_stack | SVS | Keep the Intel nodes that can take new pods"
+  ansible.builtin.set_fact:
+    _svs_nodes:
+      resources: >-
+        {%- set ok = [] -%}
+        {%- for n in _svs_nodes_all.resources | default([]) -%}
+          {%- set blocking = (n.spec.taints | default([]))
+                | selectattr('effect', 'in', ['NoSchedule', 'NoExecute'])
+                | rejectattr('key', 'in', ['node-role.kubernetes.io/control-plane', 'node-role.kubernetes.io/master'])
+                | list -%}
+          {%- if not (n.spec.unschedulable | default(false)) and blocking | length == 0 -%}
+            {%- set _ = ok.append(n) -%}
+          {%- endif -%}
+        {%- endfor -%}
+        {{ ok }}
   when: _svs_intel | bool
 
 - name: "redis_stack | SVS | Require an Intel Xeon node for LVQ / LeanVec"
   ansible.builtin.assert:
     that: (_svs_nodes.resources | default([]) | length) > 0
     fail_msg: >-
-      redis_stack_svs_compression={{ _svs_comp }} needs an Intel Xeon node with AVX-512, and no node carries
-      the labels feature.node.kubernetes.io/cpu-model.vendor_id=Intel and
-      feature.node.kubernetes.io/cpu-cpuid.AVX512F=true (Node Feature Discovery).
-      Use redis_stack_svs_compression: none, or add such a node.
+      redis_stack_svs_compression={{ _svs_comp }} needs an Intel Xeon node with AVX-512 that can take new pods.
+      Nodes with the labels feature.node.kubernetes.io/cpu-model.vendor_id=Intel and
+      feature.node.kubernetes.io/cpu-cpuid.AVX512F=true (Node Feature Discovery):
+      {{ _svs_nodes_all.resources | default([]) | length }}; of them not cordoned and without a blocking
+      NoSchedule / NoExecute taint: 0. Use redis_stack_svs_compression: none, or make such a node available.
     quiet: true
   when: _svs_intel | bool
 
