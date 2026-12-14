@@ -71,13 +71,18 @@ The build downloads Intel's prebuilt SVS library. Redis states that a Redis buil
 |---|---|---|
 | Up to about 10,000 vectors | Any index, `FLAT` is fine | All index types take about 1–2 ms. SVS compression only starts after about 10,240 vectors (training threshold) |
 | About 20,000 vectors or more | A graph index: `HNSW` or `SVS-VAMANA` | `FLAT` grows with the data (274 ms at 1M vectors); graph indexes stay at about 1–3 ms up to 10M |
-| Large data where memory matters | `SVS-VAMANA` + LVQ or LeanVec (Intel image, Xeon) | About 62–68% less index memory than HNSW, at about the same speed |
+| Large data where memory matters | `SVS-VAMANA` + LVQ or LeanVec (Intel image, Xeon) | About 62–73% less index memory than HNSW; LVQ4x8 at about the same speed |
 | Large data, official image only | `HNSW` or plain `SVS-VAMANA` | `GlobalSQ8` (the official image's compression) did not reach recall 0.95 from 100,000 vectors up |
 
 **Which compression:** Intel's selection guide ([Similarity Search Optimization Guides](https://github.com/intel/optimization-zone/blob/main/software/similarity-search/README.md), and its [Redis guide](https://github.com/intel/optimization-zone/blob/main/software/similarity-search/redis/README.md)) gives the rule of thumb: **fewer than 768 dimensions → LVQ** (LVQ4x4, LVQ4x8 or LVQ8), **768 dimensions or more → LeanVec** (LeanVec4x8 or LeanVec8x8). Our measurements on one Xeon 6 server, with Redis' default build settings:
 
 - **1536 dimensions** (OpenAI ada-002), 1M vectors: LeanVec4x8 (`REDUCE 384`) was faster than LVQ4x8 with a smaller index (1.42 ms vs 1.57 ms, 1.8 GB vs 2.3 GB) at recall 0.95.
-- **768 dimensions** (Cohere), 1M and 10M vectors: LVQ4x8 kept recall 0.979–0.981. LeanVec4x8 and LeanVec8x8 (`REDUCE 384`, the default) peaked at 0.942–0.963 within search window 320; reducing further (`REDUCE 192`) lowered recall to 0.875.
+- **768 dimensions** (Cohere), 20k to 10M vectors, with Redis' default settings (search window up to 320):
+  - **LVQ4x8** kept recall 0.976–0.999 at about HNSW's speed (10M: 1.92 ms, 17,428 searches/s) with a 62% smaller index.
+  - **LVQ4x4** gave the smallest index (73% smaller than HNSW at 10M) and stayed above recall 0.95 at every size, but needed
+    larger windows at 1M+ vectors, so it was slower there (10M: 2.96 ms, 8,912 searches/s).
+  - **LeanVec8x8** (`REDUCE 384`, the default) reached recall 0.95 up to 5M vectors (0.948 at 10M); **LeanVec4x8** up to 500k
+    (0.942 at 1M). Reducing further (`REDUCE 192`) lowered LeanVec4x8 to 0.875 at 10M.
 
 Check recall on your own data before you choose. If LeanVec recall is too low, Intel's Redis guide lists the steps: a larger `SEARCH_WINDOW_SIZE`, a larger `REDUCE`, a higher `TRAINING_THRESHOLD` (20,000–50,000), LeanVec8x8, or a larger `GRAPH_MAX_DEGREE`.
 
