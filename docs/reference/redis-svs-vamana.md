@@ -187,6 +187,9 @@ attrs = {"algorithm": "svs-vamana", "dims": 768, "distance_metric": "cosine", "d
 compression = os.environ.get("REDIS_VECTOR_COMPRESSION", "")  # empty when the switch is off
 if compression not in ("", "none"):
     attrs["compression"] = compression
+reduce = os.environ.get("REDIS_VECTOR_REDUCE", "")  # only set for LeanVec with redis_stack_svs_reduce
+if reduce and compression.startswith("LeanVec"):
+    attrs["reduce"] = int(reduce)
 schema = {
     "index": {"name": "agent_memory", "prefix": "memory", "storage_type": "hash"},
     "fields": [{"name": "user_id", "type": "tag"}, {"name": "text", "type": "text"},
