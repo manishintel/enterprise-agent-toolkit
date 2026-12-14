@@ -43,7 +43,8 @@ RUN wget -q -O /tmp/redis-full.tar.gz "https://github.com/redis/redis/releases/d
 # The toolchain the modules need (LLVM, CMake, Rust), in this build stage only.
 RUN make bootstrap
 # BUILD_INTEL_SVS_OPT=yes: RediSearch links Intel's prebuilt SVS library (LVQ / LeanVec).
-RUN export BUILD_TLS=yes BUILD_INTEL_SVS_OPT=yes DISABLE_WERRORS=yes && make -j "$(nproc)"
+# `make build redisearch`: Redis core plus only the search module (the other modules are not used).
+RUN export BUILD_TLS=yes BUILD_INTEL_SVS_OPT=yes DISABLE_WERRORS=yes && make -j "$(nproc)" build redisearch
 # redisearch.so, the shared libraries it needs that the runtime image lacks, and the licence texts.
 RUN so="$(find /usr/src/redis/modules -name redisearch.so -type f | head -1)" && echo "module: ${so}" \
     && mkdir -p /out/lib /out/licenses && cp "${so}" /out/redisearch.so \
