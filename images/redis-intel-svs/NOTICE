@@ -12,4 +12,4 @@ Redis states that a Redis built with these Intel binaries may be used only under
 AGPLv3 or SSPLv1 (https://github.com/redis/redis, "Running Redis with the Query Engine and optional
 proprietary Intel SVS-VAMANA optimisations"). By building or running this image you use Redis under RSALv2.
 
-The Dockerfile itself is part of Intel(R) AI for Enterprise Agent Toolkit and is licensed under Apache-2.0.
+The Dockerfile itself is part of Intel® Agent Toolkit and is licensed under Apache-2.0.
