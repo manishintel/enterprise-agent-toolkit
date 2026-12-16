@@ -1,4 +1,4 @@
-# SVS-VAMANA Vector Index in Redis — Intel® AI for Enterprise Agent Toolkit
+# SVS-VAMANA Vector Index in Redis
 
 The shared Redis of the Agent Toolkit is open-source **Redis 8** (`redis_stack_tag`, default `8.10.3`). Redis 8 has three vector index types built in. One of them is **SVS-VAMANA**, the graph index from Intel® [Scalable Vector Search](https://github.com/intel/ScalableVectorSearch).
 
