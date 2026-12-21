@@ -90,7 +90,23 @@ Check recall on your own data before you choose. If LeanVec recall is too low, I
 
 ## Measured results
 
-Intel® Xeon® 6 (6783P-C), one node, Redis 8.10.3 with 16 CPUs and 16 search workers per Redis, Python client on the same host. Datasets: [VectorDBBench](https://github.com/zilliztech/VectorDBBench) Cohere (768-d, up to 10M vectors) and OpenAI (1536-d, up to 5M), with recall@10 measured against exact answers for every size. 100k and 1M are the median of 3 runs; other sizes are 1 run. Each chart has its values in a table under it.
+### Test setup
+
+| | |
+|---|---|
+| CPU | Intel® Xeon® 6 6783P-C, 2 sockets × 80 cores, 2 threads per core, 4 NUMA nodes, 672 MiB L3, up to 3.9 GHz, turbo on, `performance` governor |
+| Memory | 1 TB DDR5-6400 (16 DIMMs) |
+| OS | Ubuntu 24.04.5 LTS, kernel 6.8.0-134 |
+| Redis | 8.10.3 in Kubernetes 1.35.4, one pod with a 16-CPU limit, 16 search workers. LVQ / LeanVec on the Intel build (`images/redis-intel-svs`, `BUILD_INTEL_SVS_OPT=yes`); `none` and GlobalSQ8 on the official `redis:8.10.3` image |
+| Indexes | HNSW `M 16`, `EF_CONSTRUCTION 200`. SVS-VAMANA with Redis' default build settings. LeanVec `REDUCE` as stated per result |
+| Search | k = 10, cosine distance, search window (`EF_RUNTIME` / `SEARCH_WINDOW_SIZE`) swept 10–320; each result is the fastest window that reaches the shown recall |
+| Client | Python (redis-py), on the same host. Search time = 1 client; searches per second = 64 concurrent clients |
+| Datasets | [VectorDBBench](https://github.com/zilliztech/VectorDBBench) Cohere (768-d, up to 10M vectors) and OpenAI (1536-d, up to 5M). Recall@10 against exact answers for every size |
+| Runs | 100k and 1M: median of 3 runs; other sizes: 1 run. Tested in December 2026 |
+
+**Results may vary.** These numbers come from one server with the setup above. Speed, memory and recall depend on your hardware, CPU and memory settings, Redis version and build, index settings, data and query mix. Measure with your own data before you choose. Performance varies by use, configuration and other factors.
+
+Each chart has its values in a table under it.
 
 ![Search time by number of vectors](../assets/redis-svs/1_search_time_by_size.png)
 
