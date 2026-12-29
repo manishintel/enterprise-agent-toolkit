@@ -57,6 +57,192 @@
     wait: true
   when: ((_redis_release.status | default({}, true)).status | default('') | lower) == 'failed'
 
+# --- SVS-VAMANA switch (redis_stack_svs_*). While it is off these facts keep the release as before. ---
+- name: "redis_stack | SVS | Resolve settings"
+  ansible.builtin.set_fact:
+    _svs_on: "{{ redis_stack_svs_enabled | bool }}"
+    _svs_comp: "{{ redis_stack_svs_compression | default('none') | string }}"
+    _svs_intel: >-
+      {{ (redis_stack_svs_enabled | bool)
+         and (redis_stack_svs_compression | default('none') | string) is match('^(LVQ|LeanVec)') }}
+
+- name: "redis_stack | SVS | Check the compression name"
+  ansible.builtin.assert:
+    that: _svs_comp in ['none', 'LVQ4x4', 'LVQ4x8', 'LVQ8', 'LVQ4', 'LeanVec4x8', 'LeanVec8x8']
+    fail_msg: >-
+      redis_stack_svs_compression is '{{ _svs_comp }}'; use none, LVQ4x4, LVQ4x8, LVQ8, LVQ4, LeanVec4x8 or LeanVec8x8.
+    quiet: true
+  when: _svs_on | bool
+
+- name: "redis_stack | SVS | Require the Intel image for LVQ / LeanVec"
+  ansible.builtin.assert:
+    that: redis_stack_svs_image | default('') | length > 0
+    fail_msg: >-
+      redis_stack_svs_compression={{ _svs_comp }} needs an Intel build of Redis: build images/redis-intel-svs,
+      push it to your registry and set redis_stack_svs_image (and redis_stack_svs_tag). On the official redis
+      image Redis would silently use GlobalSQ8 instead. Or set redis_stack_svs_compression: none.
+    quiet: true
+  when: _svs_intel | bool
+
+- name: "redis_stack | SVS | Check the timeout settings"
+  ansible.builtin.assert:
+    that:
+      - redis_stack_search_on_timeout in ['fail', 'return']
+      - redis_stack_search_timeout_ms | string is match('^[0-9]+$')
+      - (redis_stack_search_timeout_ms | int) > 0
+      - redis_stack_svs_reduce | string is match('^[0-9]+$')
+      - redis_stack_svs_adhoc_max | string is match('^[0-9]+$')
+    fail_msg: >-
+      redis_stack_search_on_timeout must be fail or return, redis_stack_search_timeout_ms a positive whole number of
+      milliseconds, and redis_stack_svs_reduce / redis_stack_svs_adhoc_max whole numbers of 0 or more.
+    quiet: true
+  when: _svs_on | bool
+
+# REDUCE exists only for LeanVec; RedisVL and Redis reject it with other compressions.
+- name: "redis_stack | SVS | Allow redis_stack_svs_reduce only with LeanVec"
+  ansible.builtin.assert:
+    that: (redis_stack_svs_reduce | int) == 0 or _svs_comp is match('^LeanVec')
+    fail_msg: >-
+      redis_stack_svs_reduce={{ redis_stack_svs_reduce }} is only for LeanVec compression, but
+      redis_stack_svs_compression is '{{ _svs_comp }}'. Set redis_stack_svs_reduce: 0, or use LeanVec4x8 / LeanVec8x8.
+    quiet: true
+  when: _svs_on | bool
+
+# LVQ / LeanVec run only on Intel CPUs with AVX-512; elsewhere Redis silently uses 8-bit scalar compression.
+- name: "redis_stack | SVS | Find Intel Xeon nodes with AVX-512 (NFD labels)"
+  kubernetes.core.k8s_info:
+    kind: Node
+    label_selectors:
+      - feature.node.kubernetes.io/cpu-model.vendor_id=Intel
+      - feature.node.kubernetes.io/cpu-cpuid.AVX512F=true
+  register: _svs_nodes_all
+  when: _svs_intel | bool
+
+# Only nodes that can take the Redis pod now: not cordoned, no NoExecute taint, and no NoSchedule taint other
+# than the control-plane taints the chart tolerates (charts/redis-stack/values.yaml tolerations, NoSchedule only).
+- name: "redis_stack | SVS | Keep the Intel nodes that can take new pods"
+  ansible.builtin.set_fact:
+    _svs_nodes:
+      resources: >-
+        {%- set ok = [] -%}
+        {%- for n in _svs_nodes_all.resources | default([]) -%}
+          {%- set taints = n.spec.taints | default([]) -%}
+          {%- set blocking = (taints | selectattr('effect', 'equalto', 'NoExecute') | list)
+                + (taints | selectattr('effect', 'equalto', 'NoSchedule')
+                   | rejectattr('key', 'in', ['node-role.kubernetes.io/control-plane', 'node-role.kubernetes.io/master'])
+                   | list) -%}
+          {%- if not (n.spec.unschedulable | default(false)) and blocking | length == 0 -%}
+            {%- set _ = ok.append(n) -%}
+          {%- endif -%}
+        {%- endfor -%}
+        {{ ok }}
+  when: _svs_intel | bool
+
+- name: "redis_stack | SVS | Require an Intel Xeon node for LVQ / LeanVec"
+  ansible.builtin.assert:
+    that: (_svs_nodes.resources | default([]) | length) > 0
+    fail_msg: >-
+      redis_stack_svs_compression={{ _svs_comp }} needs an Intel Xeon node with AVX-512 that can take new pods.
+      Nodes with the labels feature.node.kubernetes.io/cpu-model.vendor_id=Intel and
+      feature.node.kubernetes.io/cpu-cpuid.AVX512F=true (Node Feature Discovery):
+      {{ _svs_nodes_all.resources | default([]) | length }}; of them not cordoned and without a blocking
+      NoSchedule / NoExecute taint: 0. Use redis_stack_svs_compression: none, or make such a node available.
+    quiet: true
+  when: _svs_intel | bool
+
+# The Redis volume may be bound to one node (for example local-path): moving Redis to Intel nodes must not
+# leave the pod unschedulable. Stop before Helm when no Intel AVX-512 node satisfies the bound volume.
+- name: "redis_stack | SVS | Read the Redis data volume claim"
+  kubernetes.core.k8s_info:
+    kind: PersistentVolumeClaim
+    namespace: "{{ redis_stack_namespace }}"
+    name: db-redis-stack-server-0
+  register: _svs_pvc
+  when: _svs_intel | bool
+
+- name: "redis_stack | SVS | Read the bound volume"
+  kubernetes.core.k8s_info:
+    kind: PersistentVolume
+    name: "{{ _svs_pvc.resources[0].spec.volumeName }}"
+  register: _svs_pv
+  when:
+    - _svs_intel | bool
+    - (_svs_pvc.resources | default([]) | length) > 0
+    - (_svs_pvc.resources[0].spec.volumeName | default('')) | length > 0
+
+- name: "redis_stack | SVS | Check that an Intel AVX-512 node can use the volume"
+  vars:
+    _terms: >-
+      {{ ((_svs_pv.resources[0].spec.nodeAffinity.required | default({}, true)).nodeSelectorTerms
+          | default([], true))
+         if ((_svs_pv.resources | default([])) | length > 0
+             and ((_svs_pv.resources[0].spec | default({})).nodeAffinity | default(none)) is not none)
+         else [] }}
+    _ok: >-
+      {%- set ns = namespace(ok=(_terms | length == 0), nodes=[]) -%}
+      {%- for node in _svs_nodes.resources | default([]) -%}
+        {%- set labels = node.metadata.labels | default({}) -%}
+        {%- for term in _terms -%}
+          {%- set t = namespace(match=true) -%}
+          {#- matchFields supports only metadata.name (Kubernetes rule); anything unknown fails closed -#}
+          {%- set exprs = (term.matchExpressions | default([]) | map('combine', {'_f': false}) | list)
+                        + (term.matchFields | default([]) | map('combine', {'_f': true}) | list) -%}
+          {%- if exprs | length == 0 -%}{%- set t.match = false -%}{%- endif -%}
+          {%- for e in exprs -%}
+            {%- if e._f -%}
+              {%- set v = node.metadata.name if e.key == 'metadata.name' else none -%}
+              {%- if e.key != 'metadata.name' or e.operator not in ['In', 'NotIn'] -%}{%- set t.match = false -%}{%- endif -%}
+            {%- else -%}
+              {%- set v = labels[e.key] | default(none) -%}
+            {%- endif -%}
+            {%- set vals = e['values'] | default([]) -%}
+            {%- if e.operator == 'In' and v not in vals -%}{%- set t.match = false -%}
+            {%- elif e.operator == 'NotIn' and v in vals -%}{%- set t.match = false -%}
+            {%- elif e.operator == 'Exists' and v is none -%}{%- set t.match = false -%}
+            {%- elif e.operator == 'DoesNotExist' and v is not none -%}{%- set t.match = false -%}
+            {%- elif e.operator in ['Gt', 'Lt'] -%}
+              {%- if v is none or not (v | string is match('^-?[0-9]+$')) or (vals | length) != 1
+                     or not (vals[0] | string is match('^-?[0-9]+$')) -%}{%- set t.match = false -%}
+              {%- elif e.operator == 'Gt' and not ((v | int) > (vals[0] | int)) -%}{%- set t.match = false -%}
+              {%- elif e.operator == 'Lt' and not ((v | int) < (vals[0] | int)) -%}{%- set t.match = false -%}
+              {%- endif -%}
+            {%- elif e.operator not in ['In', 'NotIn', 'Exists', 'DoesNotExist'] -%}{%- set t.match = false -%}
+            {%- endif -%}
+          {%- endfor -%}
+          {%- if t.match -%}{%- set ns.ok = true -%}{%- endif -%}
+        {%- endfor -%}
+      {%- endfor -%}
+      {{ ns.ok }}
+  ansible.builtin.assert:
+    that: _ok | bool
+    fail_msg: >-
+      The Redis data volume ({{ _svs_pvc.resources[0].spec.volumeName | default('') }}) is bound to nodes that are
+      not Intel Xeon nodes with AVX-512, so Redis could not start with redis_stack_svs_compression={{ _svs_comp }}.
+      Move the Redis data to storage an Intel AVX-512 node can use, or use redis_stack_svs_compression: none.
+    quiet: true
+  when: _svs_intel | bool
+
+- name: "redis_stack | SVS | Build the chart values"
+  ansible.builtin.set_fact:
+    _redis_image: "{{ redis_stack_svs_image if _svs_intel | bool else redis_stack_image }}"
+    _redis_tag: "{{ redis_stack_svs_tag if _svs_intel | bool else redis_stack_tag }}"
+    _redis_extra_args: >-
+      {{ ['--search-timeout', redis_stack_search_timeout_ms | string,
+          '--search-on-timeout', redis_stack_search_on_timeout] if _svs_on | bool else [] }}
+    _redis_vector_keys: >-
+      {{ ({'REDIS_VECTOR_ALGORITHM': 'SVS-VAMANA',
+           'REDIS_VECTOR_COMPRESSION': _svs_comp,
+           'REDIS_HYBRID_ADHOC_MAX': redis_stack_svs_adhoc_max | string}
+          | combine({'REDIS_VECTOR_REDUCE': redis_stack_svs_reduce | string}
+                    if ((redis_stack_svs_reduce | int) > 0 and _svs_comp is match('^LeanVec')) else {}))
+         if _svs_on | bool else {} }}
+    _redis_affinity: >-
+      {{ {'nodeAffinity': {'requiredDuringSchedulingIgnoredDuringExecution': {'nodeSelectorTerms': [
+           {'matchExpressions': [
+             {'key': 'feature.node.kubernetes.io/cpu-model.vendor_id', 'operator': 'In', 'values': ['Intel']},
+             {'key': 'feature.node.kubernetes.io/cpu-cpuid.AVX512F', 'operator': 'In', 'values': ['true']}]}]}}}
+         if _svs_intel | bool else {} }}
+
 - name: "redis_stack | Install via Helm"
   kubernetes.core.helm:
     name: "{{ redis_stack_release_name }}"
@@ -67,8 +253,12 @@
     timeout: "10m0s"
     values:
       image:
-        repository: "{{ redis_stack_image }}"
-        tag: "{{ redis_stack_tag }}"
+        repository: "{{ _redis_image }}"
+        tag: "{{ _redis_tag }}"
+        pullPolicy: "{{ redis_stack_image_pull_policy }}"
+      extraArgs: "{{ _redis_extra_args }}"
+      vectorSearch: "{{ _redis_vector_keys }}"
+      affinity: "{{ _redis_affinity }}"
       persistence:
         storageClassName: "{{ redis_stack_storage_class }}"
         size: "{{ redis_stack_persistence_size }}"
@@ -86,6 +276,34 @@
     that: _redis_helm is succeeded
     fail_msg: "Redis Stack Helm install failed: {{ _redis_helm.msg | default('no error message returned') }}"
     quiet: true
+
+# With auth off and SVS on, the Secret stays (for REDIS_URL and the vector keys). A password written by an
+# older chart through `stringData` is not removed by Helm, so remove it here; apps must not try AUTH.
+- name: "redis_stack | Read the credentials Secret after install"
+  kubernetes.core.k8s_info:
+    kind: Secret
+    name: redis-stack-server-credentials
+    namespace: "{{ redis_stack_namespace }}"
+  register: _redis_secret_after
+  no_log: true
+  when:
+    - not (redis_stack_auth_enabled | bool)
+    - _svs_on | bool
+
+- name: "redis_stack | Remove the old password from the Secret (auth is off)"
+  kubernetes.core.k8s_json_patch:
+    kind: Secret
+    name: redis-stack-server-credentials
+    namespace: "{{ redis_stack_namespace }}"
+    patch:
+      - op: remove
+        path: /data/REDIS_PASSWORD
+  no_log: true
+  when:
+    - not (redis_stack_auth_enabled | bool)
+    - _svs_on | bool
+    - (_redis_secret_after.resources | default([]) | length) > 0
+    - _redis_secret_after.resources[0].data.REDIS_PASSWORD is defined
 
 - name: "redis_stack | Wait for pods to be ready"
   kubernetes.core.k8s_info:
@@ -105,6 +323,7 @@
 - name: "redis_stack | Install complete"
   ansible.builtin.debug:
     msg:
-      - "Redis {{ redis_stack_tag }} deployed in namespace '{{ redis_stack_namespace }}'"
+      - "Redis {{ _redis_tag }} ({{ _redis_image }}) deployed in namespace '{{ redis_stack_namespace }}'"
+      - "SVS-VAMANA switch: {{ ('on, compression ' ~ _svs_comp) if _svs_on | bool else 'off' }}"
       - "In-cluster URL: redis://default:<password>@redis-stack-server.{{ redis_stack_namespace }}.svc.cluster.local:6379"
       - "Credentials Secret: redis-stack-server-credentials (keys: REDIS_PASSWORD, REDIS_URL)"

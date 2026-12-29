@@ -112,6 +112,103 @@
     - _val_svs_drop is not skipped
     - "'OK' not in _val_svs_drop.stdout | default('')"
 
+# --- SVS-VAMANA switch: only while redis_stack_svs_enabled is true ---
+- name: "redis_stack | validate | SVS | Read the search timeout settings"
+  kubernetes.core.k8s_exec:
+    namespace: "{{ redis_stack_namespace }}"
+    pod: "{{ _val_pods.resources[0].metadata.name }}"
+    command: "redis-cli {{ ('-a ' ~ (_redis_pass.stdout | trim | quote) ~ ' --no-auth-warning ') if (_redis_pass.stdout | default('') | trim | length > 0) else '' }}--raw CONFIG GET search-*timeout"
+  register: _val_svs_cfg
+  failed_when: false
+  changed_when: false
+  no_log: true
+  when: redis_stack_svs_enabled | bool
+
+- name: "redis_stack | validate | SVS | Assert the search timeout settings"
+  vars:
+    _cfg: "{{ dict(_val_svs_cfg.stdout_lines | default([]) | batch(2) | map('list') | list) }}"
+  ansible.builtin.assert:
+    that:
+      - _cfg['search-on-timeout'] | default('') == redis_stack_search_on_timeout
+      - _cfg['search-timeout'] | default('') | string == redis_stack_search_timeout_ms | string
+    fail_msg: >-
+      Redis search timeout settings are {{ _cfg }}; expected search-on-timeout={{ redis_stack_search_on_timeout }}
+      and search-timeout={{ redis_stack_search_timeout_ms }}.
+    quiet: true
+  when: redis_stack_svs_enabled | bool
+
+- name: "redis_stack | validate | SVS | Name the test compression index"
+  ansible.builtin.set_fact:
+    _val_comp_index: "_validate_svscomp_{{ lookup('ansible.builtin.password', '/dev/null', chars=['ascii_lowercase', 'digits'], length=10) }}"
+  when:
+    - redis_stack_svs_enabled | bool
+    - redis_stack_svs_compression != 'none'
+
+# Redis quietly turns LVQ / LeanVec into GlobalSQ8 on the official image or a non-Intel CPU: catch it here.
+- name: "redis_stack | validate | SVS | Check the compression Redis really uses"
+  when:
+    - redis_stack_svs_enabled | bool
+    - redis_stack_svs_compression != 'none'
+  block:
+    - name: "redis_stack | validate | SVS | Create a test index with the configured compression"
+      kubernetes.core.k8s_exec:
+        namespace: "{{ redis_stack_namespace }}"
+        pod: "{{ _val_pods.resources[0].metadata.name }}"
+        command: "redis-cli {{ ('-a ' ~ (_redis_pass.stdout | trim | quote) ~ ' --no-auth-warning ') if (_redis_pass.stdout | default('') | trim | length > 0) else '' }}--raw FT.CREATE {{ _val_comp_index }} ON HASH PREFIX 1 {{ _val_comp_index }}: SCHEMA v VECTOR SVS-VAMANA 8 TYPE FLOAT32 DIM 16 DISTANCE_METRIC COSINE COMPRESSION {{ redis_stack_svs_compression }}"
+      register: _val_comp_create
+      failed_when: false
+      changed_when: false
+      no_log: true
+
+    - name: "redis_stack | validate | SVS | Read the test index"
+      kubernetes.core.k8s_exec:
+        namespace: "{{ redis_stack_namespace }}"
+        pod: "{{ _val_pods.resources[0].metadata.name }}"
+        command: "redis-cli {{ ('-a ' ~ (_redis_pass.stdout | trim | quote) ~ ' --no-auth-warning ') if (_redis_pass.stdout | default('') | trim | length > 0) else '' }}--raw FT.INFO {{ _val_comp_index }}"
+      register: _val_comp_info
+      failed_when: false
+      changed_when: false
+      no_log: true
+      when: "'OK' in _val_comp_create.stdout | default('')"
+  always:
+    - name: "redis_stack | validate | SVS | Drop the test compression index"
+      kubernetes.core.k8s_exec:
+        namespace: "{{ redis_stack_namespace }}"
+        pod: "{{ _val_pods.resources[0].metadata.name }}"
+        command: "redis-cli {{ ('-a ' ~ (_redis_pass.stdout | trim | quote) ~ ' --no-auth-warning ') if (_redis_pass.stdout | default('') | trim | length > 0) else '' }}FT.DROPINDEX {{ _val_comp_index }}"
+      failed_when: false
+      changed_when: false
+      no_log: true
+      when: "'OK' in _val_comp_create.stdout | default('')"
+
+# Report a failed FT.CREATE as itself, not as a compression problem.
+- name: "redis_stack | validate | SVS | Assert the test index was created"
+  ansible.builtin.assert:
+    that: "'OK' in _val_comp_create.stdout | default('')"
+    fail_msg: >-
+      Could not create a test SVS-VAMANA index with COMPRESSION {{ redis_stack_svs_compression }}:
+      {{ (_val_comp_create.stdout | default('') ~ ' ' ~ _val_comp_create.stderr | default('') ~ ' '
+          ~ _val_comp_create.msg | default('')) | trim }}
+    quiet: true
+  when:
+    - redis_stack_svs_enabled | bool
+    - redis_stack_svs_compression != 'none'
+
+- name: "redis_stack | validate | SVS | Assert the compression"
+  vars:
+    _lines: "{{ _val_comp_info.stdout_lines | default([]) }}"
+    _got: "{{ _lines[_lines.index('compression') + 1] if 'compression' in _lines else 'unknown' }}"
+  ansible.builtin.assert:
+    that: _got == redis_stack_svs_compression
+    fail_msg: >-
+      Redis uses compression '{{ _got }}' instead of '{{ redis_stack_svs_compression }}'. LVQ / LeanVec need the
+      Intel build of Redis (redis_stack_svs_image, see images/redis-intel-svs) on an Intel Xeon node with AVX-512;
+      without them Redis falls back to GlobalSQ8.
+    quiet: true
+  when:
+    - redis_stack_svs_enabled | bool
+    - redis_stack_svs_compression != 'none'
+
 - name: "redis_stack | validate | Summary"
   ansible.builtin.debug:
     msg:
@@ -120,3 +217,4 @@
       - "RediSearch module: {{ 'OK' if 'search' in _val_modules.stdout | default('') else 'FAIL' }}"
       - "SVS-VAMANA index: {{ 'OK' if 'OK' in _val_svs.stdout | default('') else 'FAIL' }}"
       - "SVS-VAMANA test index cleanup: {{ 'OK' if 'OK' in _val_svs_drop.stdout | default('') else ('SKIPPED' if _val_svs_drop is skipped else 'FAIL') }}"
+      - "SVS-VAMANA switch: {{ ('on, compression ' ~ redis_stack_svs_compression ~ ', search-on-timeout ' ~ redis_stack_search_on_timeout) if redis_stack_svs_enabled | bool else 'off' }}"

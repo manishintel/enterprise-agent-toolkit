@@ -101,6 +101,9 @@ openshell_enabled: false
 | `redis_stack_namespace` | `redis` | Namespace for Redis Stack |
 | `redis_stack_storage_class` | `""` | PVC StorageClass. Empty uses the cluster default |
 | `redis_stack_persistence_size` | `10Gi` | Redis PVC size |
+| `redis_stack_svs_enabled` | `false` | SVS switch: tells apps to create SVS-VAMANA indexes and sets a search timeout. See [SVS-VAMANA in Redis](../reference/redis-svs-vamana.md) |
+| `redis_stack_svs_compression` | `none` | Compression for apps: `none`, `LVQ4x4`, `LVQ4x8`, `LVQ8`, `LVQ4`, `LeanVec4x8`, `LeanVec8x8`. LVQ / LeanVec need `redis_stack_svs_image` and Intel Xeon nodes |
+| `redis_stack_svs_image` / `redis_stack_svs_tag` | `""` / `8.10.3` | Intel build of Redis (`images/redis-intel-svs`) for LVQ / LeanVec |
 | `pgvector_namespace` | `pgvector` | Namespace for PostgreSQL + pgvector |
 | `pgvector_database` / `pgvector_username` | `agentdb` / `agentuser` | Database and role |
 | `pgvector_storage_size` | `20Gi` | pgvector PVC size |
