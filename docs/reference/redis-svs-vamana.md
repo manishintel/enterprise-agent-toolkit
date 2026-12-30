@@ -84,9 +84,11 @@ The build downloads Intel's prebuilt SVS library. Redis states that a Redis buil
   - **LeanVec8x8** (`REDUCE 384`, the default) reached recall 0.95 up to 5M vectors (0.948 at 10M); **LeanVec4x8** up to 500k
     (0.942 at 1M). Reducing further (`REDUCE 192`) lowered LeanVec4x8 to 0.875 at 10M.
 
+- **With tuned build settings** (`GRAPH_MAX_DEGREE 64` for SVS, `M 32` for HNSW; see [Tuned build settings](#tuned-build-settings-and-larger-search-windows)), every compression reached recall 0.95 at 10M vectors, and LVQ4x8 and LeanVec8x8 did it at about HNSW's speed (1.9–2.0 ms).
+
 Check recall on your own data before you choose. If LeanVec recall is too low, Intel's Redis guide lists the steps: a larger `SEARCH_WINDOW_SIZE`, a larger `REDUCE`, a higher `TRAINING_THRESHOLD` (20,000–50,000), LeanVec8x8, or a larger `GRAPH_MAX_DEGREE`.
 
-**SVS-VAMANA without compression** gave the highest recall (0.985 at 10M) but was not faster than HNSW in our tests (10M: 2.76 ms vs 1.99 ms per search).
+**SVS-VAMANA without compression** gave the highest recall (0.985 at 10M) but was not faster than HNSW with Redis' default settings (10M: 2.76 ms vs 1.99 ms per search). With `GRAPH_MAX_DEGREE 64` it reached recall 0.999 and was about as fast as HNSW at recall 0.95.
 
 ## Measured results
 
@@ -126,6 +128,51 @@ Each chart has its values in a table under it.
 A restart rebuilds the graph: plan for minutes of loading at 1M vectors and more.
 
 **In a real agent** (LLM on CPU, about 16 s per turn), memory search was under 0.2% of task time with every index type, even with 100,000 memories per user. The index type matters when agents search a lot, memory is large, many agents run at once and the LLM is fast.
+
+### Tuned build settings and larger search windows
+
+The results above use Redis' default build settings and search windows up to 320. We ran 1M, 5M and 10M Cohere vectors again with:
+
+- **SVS-VAMANA:** `GRAPH_MAX_DEGREE 64` (default 32), `CONSTRUCTION_WINDOW_SIZE 200`;
+- **HNSW:** `M 32` (default 16), `EF_CONSTRUCTION 200`;
+- **search windows** 10, 20, 40, 80, 160, 320, 500 and 1000.
+
+Everything else is as in the test setup above. 1 run per point.
+
+![10M vectors, tuned settings: recall for each search window](../assets/redis-svs/6_tuned_recall_by_window.png)
+
+![10M vectors, tuned settings: search time for each search window](../assets/redis-svs/7_tuned_search_time_by_window.png)
+
+**10M vectors, default → tuned settings** (search time and searches per second at the smallest window that reaches recall 0.95):
+
+| Index | Search time at recall 0.95 | Searches per second (64 clients) | Best recall (window) | Index memory | Build time |
+|---|---|---|---|---|---|
+| HNSW | 1.99 → 2.07 ms | 20,204 → 20,314 | 0.974 (320) → 0.990 (1000) | 31.8 → 32.9 GB | 37 → 50 min |
+| SVS-VAMANA | 2.76 → **1.60 ms** | 12,742 → **19,460** | 0.985 (320) → **0.999** (1000) | 29.8 → 31.0 GB | 50 → 94 min |
+| SVS + LVQ4x8 | 1.92 → 1.96 ms | 17,428 → 16,106 | 0.979 (320) → **0.996** (1000) | 12.0 → 13.2 GB | 44 → 74 min |
+| SVS + LVQ4x4 | 2.96 → **1.92 ms** | 8,912 → **16,445** | 0.958 → 0.972 (1000) | 8.5 → 9.7 GB | 48 → 81 min |
+| SVS + LeanVec8x8 | not reached → **1.88 ms** | – → **20,885** | 0.948 → 0.979 (1000) | 12.1 → 13.3 GB | 44 → 65 min |
+| SVS + LeanVec4x8 | not reached → 4.54 ms | – → 5,843 | 0.943 → 0.975 (1000) | 10.3 → 11.5 GB | 47 → 65 min |
+
+What this shows:
+
+- **Higher graph degree helps SVS most.** Every SVS variant reached recall 0.95 at 10M. Plain SVS-VAMANA, LVQ4x4 and LeanVec8x8 became 35–50% faster at that recall, or reached it for the first time.
+- **The cost is at build time and in memory.** Builds took 1.4–1.9× longer (10M: 65–94 min), and indexes were about 10% larger. A restart rebuilds the graph, so restarts take longer too.
+- **Windows above 320 are for top recall only.** SVS-VAMANA, LVQ4x8 and HNSW still gain a little (10M, window 320 → 1000: 0.996 → 0.999, 0.992 → 0.996, 0.984 → 0.990), but each search takes 2–3× longer (for example LVQ4x8: 5.7 → 17.1 ms).
+- **Compression sets a ceiling.** LVQ4x4 and the LeanVec variants level off at about 0.97–0.98 whatever the window.
+- **One odd result:** at 5M vectors, LeanVec4x8 reached only 0.728 at window 1000, while 1M and 10M reached 0.974–0.975. We did not find the cause. Check LeanVec4x8 recall on your own data.
+
+**Which settings to use:**
+
+| Your goal | Settings |
+|---|---|
+| Recall about 0.95, fast search | Default build settings, or `GRAPH_MAX_DEGREE 64` if your SVS index does not reach 0.95. Window 40–80 |
+| Recall 0.98–0.99 | `GRAPH_MAX_DEGREE 64` with SVS-VAMANA or LVQ4x8, window 160–320 (3–6 ms at 10M) |
+| Highest recall (0.995 or more) | SVS-VAMANA or LVQ4x8 with `GRAPH_MAX_DEGREE 64`, window 500–1000 (8–22 ms at 10M) |
+| Smallest index | LVQ4x4 with `GRAPH_MAX_DEGREE 64`: recall 0.95 at 1.9 ms, 9.7 GB at 10M, but no more than about 0.97 |
+| Fast builds or frequent restarts | Keep the default graph degree |
+
+`GRAPH_MAX_DEGREE` and `CONSTRUCTION_WINDOW_SIZE` are set in `FT.CREATE` and need a rebuild to change. The search window can be set per query, so you can try larger windows on a running index.
 
 ## Filtered search: set the hybrid policy
 
@@ -238,7 +285,7 @@ RedisVL 0.34.0 reads a compressed index back with the wrong compression name (`G
 | `redis_stack_search_on_timeout` | same | `fail` | `search-on-timeout` while SVS is on |
 | `redis_stack_image` / `redis_stack_tag` | same | `redis` / `8.10.3` | Redis image while SVS is off or without LVQ / LeanVec. SVS-VAMANA needs **8.2 or later** |
 | `redis_stack_image_pull_policy` | same | `Always` | Image pull policy; `IfNotPresent` for an image loaded on the nodes instead of a registry |
-| `GRAPH_MAX_DEGREE` | `FT.CREATE` | `32` | Links per vector in the graph. Higher = more accurate, more memory |
+| `GRAPH_MAX_DEGREE` | `FT.CREATE` | `32` | Links per vector in the graph. Higher = more accurate, more memory, slower build. 64 tested above |
 | `CONSTRUCTION_WINDOW_SIZE` | `FT.CREATE` | `200` | Search window while building. Higher = better graph, slower build |
 | `TRAINING_THRESHOLD` | `FT.CREATE` | `10240` | Vectors used to learn the compression; below it the index behaves like FLAT |
 | `SEARCH_WINDOW_SIZE` | `FT.CREATE` or the query | `10` | Search window. Higher = more accurate, slower |
