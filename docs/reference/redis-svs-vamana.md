@@ -86,7 +86,7 @@ The build downloads Intel's prebuilt SVS library. Redis states that a Redis buil
 
 - **With tuned build settings** (`GRAPH_MAX_DEGREE 64` for SVS, `M 32` for HNSW; see [Tuned build settings](#tuned-build-settings-and-larger-search-windows)), every compression reached recall 0.95 at 10M vectors, and LVQ4x8 and LeanVec8x8 did it at about HNSW's speed (1.9–2.0 ms).
 
-Check recall on your own data before you choose. If LeanVec recall is too low, Intel's Redis guide lists the steps: a larger `SEARCH_WINDOW_SIZE`, a larger `REDUCE`, a higher `TRAINING_THRESHOLD` (20,000–50,000), LeanVec8x8, or a larger `GRAPH_MAX_DEGREE`.
+Check recall on your own data before you choose. If LeanVec recall is too low, Intel's Redis guide lists the steps: a larger `SEARCH_WINDOW_SIZE`, a larger `REDUCE`, a higher `TRAINING_THRESHOLD` (20,000–50,000), LeanVec8x8, or a larger `GRAPH_MAX_DEGREE`. In our tests at 10M vectors, `GRAPH_MAX_DEGREE 64` raised the best recall of LeanVec8x8 from 0.948 to 0.979 and of LeanVec4x8 from 0.943 to 0.975 (search windows up to 1000).
 
 **SVS-VAMANA without compression** gave the highest recall (0.985 at 10M) but was not faster than HNSW with Redis' default settings (10M: 2.76 ms vs 1.99 ms per search). With `GRAPH_MAX_DEGREE 64` it reached recall 0.999 and was about as fast as HNSW at recall 0.95.
 
@@ -100,8 +100,8 @@ Check recall on your own data before you choose. If LeanVec recall is too low, I
 | Memory | 1 TB DDR5-6400 (16 DIMMs) |
 | OS | Ubuntu 24.04.5 LTS, kernel 6.8.0-134 |
 | Redis | 8.10.3 in Kubernetes 1.35.4, one pod with a 16-CPU limit, 16 search workers. LVQ / LeanVec on the Intel build (`images/redis-intel-svs`, `BUILD_INTEL_SVS_OPT=yes`); `none` and GlobalSQ8 on the official `redis:8.10.3` image |
-| Indexes | HNSW `M 16`, `EF_CONSTRUCTION 200`. SVS-VAMANA with Redis' default build settings. LeanVec `REDUCE` as stated per result |
-| Search | k = 10, cosine distance, search window (`EF_RUNTIME` / `SEARCH_WINDOW_SIZE`) swept 10–320; each result is the fastest window that reaches the shown recall |
+| Indexes | HNSW `M 16`, `EF_CONSTRUCTION 200`. SVS-VAMANA with Redis' default build settings. LeanVec `REDUCE` as stated per result. [Tuned build settings](#tuned-build-settings-and-larger-search-windows): SVS `GRAPH_MAX_DEGREE 64`, HNSW `M 32` |
+| Search | k = 10, cosine distance, search window (`EF_RUNTIME` / `SEARCH_WINDOW_SIZE`) swept 10–320 (10–1000 for the tuned build settings); each result is the fastest window that reaches the shown recall |
 | Client | Python (redis-py), on the same host. Search time = 1 client; searches per second = 64 concurrent clients |
 | Datasets | [VectorDBBench](https://github.com/zilliztech/VectorDBBench) Cohere (768-d, up to 10M vectors) and OpenAI (1536-d, up to 5M). Recall@10 against exact answers for every size |
 | Runs | 100k and 1M: median of 3 runs; other sizes: 1 run. Tested in December 2026 |
@@ -153,6 +153,17 @@ Everything else is as in the test setup above. 1 run per point.
 | SVS + LVQ4x4 | 2.96 → **1.92 ms** | 8,912 → **16,445** | 0.958 → 0.972 (1000) | 8.5 → 9.7 GB | 48 → 81 min |
 | SVS + LeanVec8x8 | not reached → **1.88 ms** | – → **20,885** | 0.948 → 0.979 (1000) | 12.1 → 13.3 GB | 44 → 65 min |
 | SVS + LeanVec4x8 | not reached → 4.54 ms | – → 5,843 | 0.943 → 0.975 (1000) | 10.3 → 11.5 GB | 47 → 65 min |
+
+**All sizes, tuned settings** (search time at the smallest window that reaches recall 0.95, and the best recall over windows 10–1000):
+
+| Index | 1M: time at 0.95 | 5M: time at 0.95 | 10M: time at 0.95 | Best recall 1M / 5M / 10M |
+|---|---|---|---|---|
+| HNSW, `M 32` | 2.02 ms | 2.05 ms | 2.07 ms | 0.996 / 0.995 / 0.990 |
+| SVS-VAMANA, degree 64 | 2.00 ms | 2.06 ms | 1.60 ms | 0.999 / 0.999 / 0.999 |
+| SVS + LVQ4x8, degree 64 | 1.65 ms | 1.99 ms | 1.96 ms | 0.996 / 0.996 / 0.996 |
+| SVS + LVQ4x4, degree 64 | 2.38 ms | 2.79 ms | 1.92 ms | 0.968 / 0.967 / 0.972 |
+| SVS + LeanVec8x8, degree 64 | 1.73 ms | 1.96 ms | 1.88 ms | 0.975 / 0.976 / 0.979 |
+| SVS + LeanVec4x8, degree 64 | 3.63 ms | not reached | 4.54 ms | 0.974 / 0.728 / 0.975 |
 
 What this shows:
 
